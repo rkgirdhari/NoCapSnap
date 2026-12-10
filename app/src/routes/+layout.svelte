@@ -3,6 +3,7 @@
   import { page } from "$app/state";
   import { bridge } from "$lib/bridge";
   import Icon, { type IconName } from "$lib/components/Icon.svelte";
+  import TopBar from "$lib/components/TopBar.svelte";
 
   let { children } = $props();
 
@@ -23,21 +24,53 @@
     if (path === "/" || path.startsWith("/capture")) return "/";
     return tabs.find((t) => t.href !== "/" && path.startsWith(t.href))?.href ?? null;
   });
+  const publicPath = $derived(page.url.pathname.replace(/\/+$/, "") || "/");
+  const publicArea = $derived(publicPath === "/restaurant" || publicPath === "/guest");
   const showTabs = $derived(
-    section !== null && !(page.url.pathname.startsWith("/capture") && page.state.step),
+    bridge.mode !== "none" && section !== null && !(page.url.pathname.startsWith("/capture") && page.state.step),
   );
 </script>
+
+<svelte:head>
+  {#if bridge.mode === "none" && publicPath === "/"}
+    <title>No Cap Snap · Restaurant & Guest</title>
+    <meta name="description" content="Choose the restaurant entrypoint or open private guest feedback with No Cap Snap." />
+  {/if}
+</svelte:head>
 
 <div class="shell" class:with-tabs={showTabs}>
   {#if bridge.mode === "preview"}
     <p class="ribbon">Browser preview · nothing is saved</p>
   {/if}
 
-  {#if bridge.mode === "none"}
+  {#if bridge.mode === "none" && publicPath === "/"}
+    <TopBar />
+    <main class="page public-home">
+      <p class="kicker">Private by design</p>
+      <h1 class="display">The plate.<br />Your perspective.</h1>
+      <p class="muted">Choose your side of the table. Staff capture and service tools live in the CapSnap Android app; guests can share feedback in their browser.</p>
+      <nav class="product-areas" aria-label="Product areas">
+        <a class="card product-area" href="/restaurant">
+          <Icon name="plate" size={28} />
+          <h2 class="title">Restaurant</h2>
+          <p>Learn about the native staff workspace for capture, offline history, and insights.</p>
+          <span>Restaurant entrypoint <Icon name="chevron-right" size={18} /></span>
+        </a>
+        <a class="card product-area" href="/guest">
+          <Icon name="qr" size={28} />
+          <h2 class="title">Guest</h2>
+          <p>Open your private feedback invitation. No app or account required.</p>
+          <span>Guest entrypoint <Icon name="chevron-right" size={18} /></span>
+        </a>
+      </nav>
+    </main>
+  {:else if bridge.mode === "none" && !publicArea}
     <main class="page none">
       <p class="kicker">NO CAP SNAP</p>
       <h1 class="display">Open CapSnap on the phone.</h1>
       <p class="muted">This page is the staff app's shell. It only works inside the CapSnap Android app.</p>
+      <a class="btn primary" href="/restaurant">Restaurant entrypoint</a>
+      <a class="btn outline" href="/guest">Guest entrypoint</a>
     </main>
   {:else}
     {@render children()}
@@ -85,6 +118,40 @@
   }
   .none > * + * {
     margin-top: 16px;
+  }
+
+  .public-home {
+    padding-top: 34px;
+    padding-bottom: 48px;
+  }
+  .public-home > * + * {
+    margin-top: 20px;
+  }
+  .product-areas {
+    display: grid;
+    gap: 12px;
+  }
+  .product-area {
+    display: grid;
+    gap: 12px;
+    padding: 24px;
+    text-decoration: none;
+  }
+  .product-area > :global(svg),
+  .product-area span {
+    color: var(--cta);
+  }
+  .product-area p {
+    margin: 0;
+    color: var(--secondary);
+    font-size: 14px;
+  }
+  .product-area span {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 650;
   }
 
   .tabbar {

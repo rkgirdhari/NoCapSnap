@@ -12,3 +12,8 @@ build
 *.keystore
 keystore.properties
 google-play-service-account.json
+
+# Isolated test fixture tokens and Python caches
+.guest-e2e-browser.json
+__pycache__/
+*.pyc

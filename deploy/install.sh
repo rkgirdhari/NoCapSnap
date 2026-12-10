@@ -158,6 +158,19 @@ render() {
     if ! has_ipv6; then
         out=$(printf '%s\n' "$out" | sed '/# ipv6$/d')
     fi
+    # First install remains proxy-only. A later re-run must not remove an activated shell.
+    if [ "$1" = yes ] && [ -L "$ROOT/web-current" ] && [ -f "$ROOT/web-current/index.html" ]; then
+        command -v python3 >/dev/null || die "python3 is required to preserve the installed web shell"
+        local candidate
+        candidate=$(mktemp)
+        printf '%s\n' "$out" >"$candidate"
+        if ! out=$(python3 "$HERE/render-web-site.py" "$candidate" "$ROOT/web-current" \
+            "$env_file" "$DOMAIN" "$HERE/nginx/web-shell.locations.in"); then
+            rm -f "$candidate"
+            die "could not preserve the installed web shell; nginx was not changed"
+        fi
+        rm -f "$candidate"
+    fi
     printf '%s\n' "$out"
 }
 

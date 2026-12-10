@@ -10,6 +10,11 @@ ZAP VPS docs; the reasons for each choice are in
 | `preflight.sh` | the box, as root | Read-only checks: architecture, OS, systemd, nginx, ports, disk, DNS. Changes nothing |
 | `install.sh` | the box, as root | First install, and safe re-runs. See its header for the options |
 | `smoke.sh` | your own computer | Checks the live site from outside: TLS, redirect, headers, upload limit, exposure |
+| `publish.sh` | Actions runner | Uploads verified binary + shell artifacts and the kit over pinned SSH |
+| `activate-staged.sh` | the box, as root | Verifies checksums, safely stages static files, then activates the existing Rust release and shell |
+| `web-activate.sh` | the box, as root | Atomic web switch; tests nginx, checks HTTPS paths, restores only CapSnap on failure |
+| `render-web-site.py`, `nginx/web-shell.locations.in` | the box | Replaces only CapSnap HTTPS locations, preserving the site's TLS and HTTP configuration |
+| `web-rehearsal.sh` | CI or a test box, as root | Private nginx/TLS rehearsal of success and nginx-test, reload and health failure rollback |
 | `bin/capsnap-release` | the box (installed to `/usr/local/sbin`) | Switch releases, check health, switch back if a release fails |
 | `bin/capsnapctl` | the box (installed to `/usr/local/sbin`) | Admin commands (restaurants, staff, menus) as the service user |
 | `systemd/`, `nginx/`, `capsnap.env.in` | templates | Used by `install.sh` |
@@ -19,6 +24,8 @@ ZAP VPS docs; the reasons for each choice are in
 | Path | Holds | Notes |
 |---|---|---|
 | `/var/www/capsnap/releases/<UTC time>-<id>/capsnap-server` | Binaries, newest 5 kept | `current` and `previous` are symlinks |
+| `/var/www/capsnap/web-releases/<UTC time>-<id>/` | Only production Svelte static output | `web-current` is switched with an atomic rename, independently of the binary |
+| `/var/www/capsnap/web-rollbacks/<time>-<random>/` | Prior CapSnap site file and prior web symlink | Root-only snapshots; `web-rollback` points to the latest successful transaction's snapshot |
 | `/var/lib/capsnap/` | The SQLite database and photos | Owned by `capsnap`, mode 0700. **Never** inside `/var/www/capsnap` |
 | `/etc/capsnap/capsnap.env` | Settings: guest-link base URL, bind address, data directory | `root:capsnap` 0640 |
 | `/etc/systemd/system/capsnap.service` | The sandboxed service | Runs as `capsnap`, not root |
@@ -112,8 +119,17 @@ root on the box unless marked otherwise.
 
 The `deploy` job in `.github/workflows/capsnap-server.yml` runs only when you start it:
 **Actions → CapSnap server → Run workflow** on `main`, with **deploy** ticked. It uploads
-the new binary, runs `capsnap-release activate`, and runs `smoke.sh` against the domain. A
-release that fails its health check is switched back automatically.
+the new binary and production shell, runs the existing `capsnap-release activate`, then
+`web-activate.sh`, and runs `smoke.sh` against the domain. Each activation has its own rollback:
+a failing binary is restored by `capsnap-release`; a failing web activation restores the old
+web symlink and CapSnap site. A web failure does not automatically undo a healthy Rust release.
+All existing backup, restore and binary-failure rehearsals still gate deployment.
+
+The `web` job uses Node 22, reads the exact pnpm version from `app/package.json`, installs with
+the frozen lockfile, runs `pnpm check` and `pnpm build`, and publishes **capsnap-web-shell**:
+`capsnap-web.tar.gz` plus `capsnap-web.tar.gz.sha256`. Only `app/build/` is archived; no source,
+`.env`, private state or `node_modules` belongs in the artifact. Changes to `app/**` trigger the
+workflow too. Both artifact checksums are verified before upload and again on the VPS.
 
 It needs these repository settings:
 
@@ -126,6 +142,64 @@ It needs these repository settings:
 - **Variable:** `CAPSNAP_DOMAIN`, the guest domain.
 - **Environment (optional):** `capsnap-production`, with you as a required reviewer, if you want
   to approve each deploy.
+
+## Production web shell and rollback
+
+The intended production origin is `https://nocapsnap.hammurabi.click`. Set `CAPSNAP_DOMAIN` to
+the **existing** host in `/etc/capsnap/capsnap.env`; activation refuses a different host rather
+than changing `CAPSNAP_PUBLIC_BASE_URL` or invalidating guest QRs. It reads the Rust loopback
+upstream from `CAPSNAP_BIND`. The VPS also needs Python 3, `flock`, nginx,
+curl and the existing `capsnap-release` install. A non-root SSH user needs passwordless sudo for
+the deployment script. Secret-list access returning HTTP 403 does not prove the secrets are
+missing: an administrator must confirm them in Actions settings. Dispatch through the API also
+requires a token permitted to write Actions; no new application secret is needed by this kit.
+
+First install stays compatible: until a shell is explicitly activated, the existing root proxy
+continues serving Rust. Re-running `install.sh` after activation preserves shell routes and all
+existing backup timer, public-key, service and release installation behavior.
+
+The activated HTTPS site serves `/` from `index.html`, public `/restaurant` and `/guest` from
+their prerendered `.html`/`index.html` output (or the exact route's `200.html` fallback), and real
+typed deep routes from the emitted files. Unknown URLs receive **HTTP 404**, optionally with the
+Svelte error-shell body, rather than a misleading blanket SPA HTTP 200. `/api/`, `/g/` and the
+live `/privacy` policy remain Rust proxies on the same origin; `/g` redirects to `/g/`. Existing
+certificate paths, TLS directives, HTTP/ACME routing and proxy headers are retained. No unrelated
+site, global nginx config, guest base URL, database or systemd service is changed by web activation.
+Only `/_app/immutable/` receives immutable year-long caching; HTML and other static files get
+`Cache-Control: no-cache`, HSTS and privacy/security headers. Rust's own CSP remains authoritative
+for its proxied portal and policy.
+
+The web script takes a lock, snapshots **only** the CapSnap site and current web symlink, stages
+the new site file in the same directory, atomically replaces the web link, runs the full `nginx -t`
+**before** any reload, then verifies TLS and `/`, `/restaurant`, `/guest`, `/api/v1/health`, `/g/`,
+`/g`, `/privacy`, an immutable asset and an unknown URL. A failed config test, reload or health
+check restores that snapshot. There can be a brief transition between the file/link switch and
+nginx reload; failed tests never reload a rejected configuration.
+Web activation also refuses while the existing data directory contains `BACKUP_FAILED`;
+web rollback remains available, just like binary rollback.
+
+Keep a current copy of this `deploy/` kit on the VPS for manual recovery. Commands below run as
+root from that folder (or prefix them with `sudo`):
+
+```bash
+./web-activate.sh status
+./web-activate.sh rollback                         # previous site's config + previous web symlink
+./web-activate.sh rollback /var/www/capsnap/web-rollbacks/<snapshot>
+./web-activate.sh activate /var/www/capsnap/web-releases/<release> --domain nocapsnap.hammurabi.click
+capsnap-release rollback                          # separate: undo the Rust binary only
+./smoke.sh nocapsnap.hammurabi.click
+```
+
+Rollback to the first activation's snapshot removes `web-current` and restores the proxy-only
+site. Do not delete a web release referenced by the current link or any snapshot you may restore.
+Web releases and snapshots are intentionally not auto-pruned. After a verified rollout, prune only
+unreferenced old web releases/snapshots manually; the existing binary tool keeps its own five-release
+policy. If a script reports **CRITICAL** during restore, do not reload blindly: inspect the saved
+`site.path`, `site.conf` and `web-current` in the named root-only snapshot, restore those two items,
+run `nginx -t`, then reload nginx. Never replace `/etc/nginx/nginx.conf` or another vhost to recover.
+
+For a focused rehearsal without touching any installed vhost: `sudo ./web-rehearsal.sh`, or add a
+downloaded `capsnap-web.tar.gz` as its argument to test that exact production artifact.
 
 ## Running it
 

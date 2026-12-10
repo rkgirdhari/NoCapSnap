@@ -1,0 +1,64 @@
+    # BEGIN CapSnap web shell
+    # Managed by deploy/web-activate.sh. TLS, ACME and other vhosts are untouched.
+    root @WEB_ROOT@;
+    index index.html;
+    error_page 404 =404 /200.html;
+
+    location ^~ /api/ {
+@PROXY@
+    }
+    location = /api {
+@PROXY@
+    }
+    location = /g {
+        return 308 /g/$is_args$args;
+    }
+    location ^~ /g/ {
+@PROXY@
+    }
+    # This is the live Rust policy, not a copy baked into the shell.
+    location = /privacy {
+@PROXY@
+    }
+    location = /privacy/ {
+        return 308 /privacy$is_args$args;
+    }
+
+    location ^~ /_app/immutable/ {
+        try_files $uri =404;
+@ASSET_HEADERS@
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+    location = / {
+        try_files /index.html /200.html =404;
+@HTML_HEADERS@
+    }
+    location = /restaurant {
+        try_files /restaurant.html /restaurant/index.html /200.html =404;
+@HTML_HEADERS@
+    }
+    location = /guest {
+        try_files /guest.html /guest/index.html /200.html =404;
+@HTML_HEADERS@
+    }
+    location = /restaurant/ {
+        return 308 /restaurant$is_args$args;
+    }
+    location = /guest/ {
+        return 308 /guest$is_args$args;
+    }
+    # A Svelte fallback body may render the error UI, but never turns a bad URL into 200.
+    location = /200.html {
+        internal;
+@HTML_HEADERS@
+    }
+    location ~ (^|/)\. {
+        return 404;
+    }
+    location / {
+        # adapter-static emits either route.html or route/index.html.
+        # No blanket SPA fallback: only real files or prerendered routes get HTTP 200.
+        try_files $uri $uri.html $uri/index.html =404;
+@HTML_HEADERS@
+    }
+    # END CapSnap web shell

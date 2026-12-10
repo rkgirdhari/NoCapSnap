@@ -102,6 +102,42 @@ pnpm check          # svelte-check, warnings fail
 ANDROID_HOME=… NDK_HOME=… JAVA_HOME=… scripts/build-android.sh   # debug APK + Play checks
 ```
 
+### Unified production web shell
+
+The browser entrypoints share the existing production origin:
+
+- `/restaurant` introduces the Restaurant product area. Capture, offline storage, sync and
+  device history still require the installed staff app; the website does not simulate a
+  staff session or claim to read production feedback.
+- `/guest` explains the private invitation workflow and links to the real Rust portal at `/g/`.
+- `/api/*`, `/g/*`, and `/privacy` remain served by Rust behind nginx. Guest cookies and
+  invitation fragments stay on the same origin.
+
+Build the static shell with `VITE_CAPSNAP_PREVIEW=0 pnpm build` in `app/`; never publish the
+in-memory design-preview bridge. See `deploy/README.md` for the VPS release and rollback.
+For local development the Vite gateway proxies Rust paths to `CAPSNAP_BACKEND_URL`
+(default `http://127.0.0.1:8080`).
+
+### Guest end-to-end checks
+
+Build Rust with `cargo build --locked` in `server/`, then build the shell in `app/` as above.
+`python3 scripts/run-guest-e2e-local.py` creates a dedicated temporary restaurant, dish and
+capture, starts an isolated Rust backend and nginx static gateway, runs the HTTP workflow,
+and cleans up. It requires nginx, curl and Pillow, and never touches production data.
+
+The HTTP checks cover public area routes, the portal, invalid invitations, unauthenticated
+photo access, token-to-cookie exchange, the dish/location payload, authenticated photo,
+rating/comment validation, feedback storage, duplicate submission and replay protection.
+For an already-running environment, `GUEST_TOKEN=<dedicated-test-token>
+SHELL_BASE_URL=<same-origin-url> bash scripts/test-guest-e2e.sh` consumes that test invitation.
+Do not use an actual guest's invitation for testing.
+
+For a real browser test, start `python3 scripts/run-guest-e2e-local.py --keep-running`, then
+run `python3 scripts/test-guest-browser.py` in another terminal. The browser check requires
+Playwright plus Chromium; it covers product switching, ordinary portal navigation, QR
+fragment removal, photo loading, private session cookies, rating/comment submission,
+confirmation and replay rejection. Stop the fixture with Ctrl+C after testing.
+
 **Getting the APK and the Windows installers:**
 
 - **From GitHub Actions.** The Android workflow (`.github/workflows/android.yml`) builds a release APK for every

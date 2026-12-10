@@ -1,4 +1,4 @@
-# CapSnap server: tests, a static x86_64 build, a full rehearsal of the
+# CapSnap server and Svelte shell: tests, static builds, a full rehearsal of the
 # deploy kit on a real systemd + nginx machine, and (only when run by hand from main)
 # a deploy to the ZAP VPS. W3b; see deploy/README.md.
 name: CapSnap server
@@ -6,6 +6,7 @@ name: CapSnap server
 on:
   pull_request:
     paths:
+      - "app/**"
       - "server/**"
       - "crates/capsnap-onboard/**"
       - "crates/capsnap-store/**"
@@ -14,6 +15,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "app/**"
       - "server/**"
       - "crates/capsnap-onboard/**"
       - "crates/capsnap-store/**"
@@ -73,6 +75,46 @@ jobs:
           shellcheck deploy/*.sh
           shellcheck -s sh deploy/bin/capsnap-release deploy/bin/capsnapctl
           shellcheck deploy/bin/capsnap-backup   # bash, by its shebang
+          python3 -c "from pathlib import Path; compile(Path('deploy/render-web-site.py').read_text(), 'render-web-site.py', 'exec')"
+
+  web:
+    name: Build production Svelte shell (Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+        with:
+          # Read packageManager from the package; no duplicate pnpm version pin.
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+      - name: Check and build
+        working-directory: app
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm build
+      - name: Package static output (no source or node_modules)
+        run: |
+          test -f app/build/index.html
+          test -f app/build/200.html
+          test -d app/build/_app/immutable
+          mkdir -p dist
+          tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
+            -C app/build -czf dist/capsnap-web.tar.gz .
+          (cd dist && sha256sum capsnap-web.tar.gz > capsnap-web.tar.gz.sha256 && sha256sum -c capsnap-web.tar.gz.sha256)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: capsnap-web-shell
+          path: |
+            dist/capsnap-web.tar.gz
+            dist/capsnap-web.tar.gz.sha256
+          retention-days: 14
+          if-no-files-found: error
 
   build:
     name: Build (static x86_64 musl)
@@ -114,7 +156,7 @@ jobs:
   # sandboxing, the journald namespace) and a real nginx, with a test certificate.
   kit:
     name: Deploy kit rehearsal (systemd + nginx)
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -147,6 +189,20 @@ jobs:
             --tls-cert "$PWD/ca/fullchain.pem" --tls-key "$PWD/ca/site.key"
       - name: Smoke test
         run: deploy/smoke.sh capsnap.test
+      - uses: actions/download-artifact@v8
+        with:
+          name: capsnap-web-shell
+          path: dist
+      - name: Web activation and failure rollback (isolated nginx)
+        run: sudo deploy/web-rehearsal.sh dist/capsnap-web.tar.gz
+      - name: Serve the production shell with the installed Rust backend
+        run: |
+          (cd dist && sha256sum -c capsnap-web.tar.gz.sha256)
+          web=/var/www/capsnap/web-releases/ci-shell
+          sudo install -d -m 0755 "$web"
+          sudo tar -xzf dist/capsnap-web.tar.gz -C "$web"
+          sudo deploy/web-activate.sh activate "$web" --domain capsnap.test
+          deploy/smoke.sh capsnap.test
       - name: The unit, its sandbox and its logs
         run: |
           sudo systemd-analyze verify /etc/systemd/system/capsnap.service
@@ -222,6 +278,8 @@ jobs:
           sudo deploy/install.sh --domain capsnap.test --binary dist/capsnap-server \
             --tls-cert "$PWD/ca/fullchain.pem" --tls-key "$PWD/ca/site.key"
           test "$(count)" = "$before"
+          curl -fsS --noproxy '*' --resolve capsnap.test:443:127.0.0.1 https://capsnap.test/restaurant >/dev/null
+          sudo grep -q '# BEGIN CapSnap web shell' /etc/nginx/sites-available/capsnap.conf
       - name: Server output on failure
         if: failure()
         run: |
@@ -237,7 +295,7 @@ jobs:
   # Variable: CAPSNAP_DOMAIN (G1).
   deploy:
     name: Deploy to the VPS
-    needs: [build, kit]
+    needs: [build, web, kit]
     if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -258,8 +316,12 @@ jobs:
         with:
           name: capsnap-server-x86_64-linux-musl
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: capsnap-web-shell
+          path: dist
       - name: Check the artifact
-        run: cd dist && sha256sum -c capsnap-server.sha256
+        run: cd dist && sha256sum -c capsnap-server.sha256 && sha256sum -c capsnap-web.tar.gz.sha256
       - name: SSH, with the host key pinned
         env:
           DEPLOY_KEY: ${{ secrets.VPS_DEPLOY_KEY }}
@@ -272,16 +334,7 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
       - name: Upload and activate
-        run: |
-          release="$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::12}"
-          dir="/var/www/capsnap/releases/$release"
-          opts=(-i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes)
-          sudo_=""; [ "$VPS_USER" = root ] || sudo_="sudo -n"
-          remote() { ssh "${opts[@]}" -p "$VPS_PORT" "$VPS_USER@$VPS_HOST" "$@"; }
-          remote "command -v capsnap-release >/dev/null" ||
-            { echo "::error::capsnap-release is not on the box; run install.sh there first"; exit 1; }
-          remote "$sudo_ install -d -m 0755 $dir && $sudo_ install -m 0755 /dev/stdin $dir/capsnap-server" < dist/capsnap-server
-          remote "$sudo_ capsnap-release activate $dir"
+        run: bash deploy/publish.sh
       - name: Smoke test from outside
         run: bash deploy/smoke.sh "$CAPSNAP_DOMAIN"
       - name: Remove the key
