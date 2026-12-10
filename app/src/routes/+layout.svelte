@@ -40,7 +40,7 @@
 
 <div class="shell" class:with-tabs={showTabs}>
   {#if bridge.mode === "preview"}
-    <p class="ribbon">Browser preview · nothing is saved</p>
+    <aside class="ribbon" aria-label="Browser preview">Browser preview · nothing is saved</aside>
   {/if}
 
   {#if bridge.mode === "none" && publicPath === "/"}

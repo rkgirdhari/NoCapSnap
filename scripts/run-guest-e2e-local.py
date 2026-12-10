@@ -41,7 +41,7 @@ def main():
         password = secrets.token_urlsafe(24)
         admin('create-staff', 'e2e-test', 'e2e-staff', 'E2E Staff', 'admin', location, input=password + '\n')
         menu = work / 'menu.json'
-        menu.write_text(json.dumps([{'name': 'E2E saffron cod', 'category': 'Main'}]) + '\n')
+        menu.write_text(json.dumps([{'name': 'E2E saffron cod', 'category': 'Main'}, {'name': 'E2E mushroom risotto', 'category': 'Main'}]) + '\n')
         admin('import-menu', location, str(menu))
         log = (work / 'backend.log').open('w')
         backend = subprocess.Popen([str(binary), 'serve'], env=env, stdout=log, stderr=log)
@@ -99,19 +99,21 @@ http {{
                     return json.load(response)
             login = request('/api/v1/auth/sessions', {'login': 'e2e-staff', 'password': password, 'deviceLabel': 'isolated-e2e'})
             staff_token = login['token']
-            item = request(f'/api/v1/locations/{location}/menu-items', token=staff_token)[0]['id']
+            items = request(f'/api/v1/locations/{location}/menu-items', token=staff_token)
+            item = next(dish['id'] for dish in items if dish['name'] == 'E2E saffron cod')
+            second_item = next(dish['id'] for dish in items if dish['name'] == 'E2E mushroom risotto')
             image = work / 'plate.jpg'
             Image.new('RGB', (48, 48), (253, 207, 16)).save(image, 'JPEG', quality=91)
             jpeg = image.read_bytes()
             media = request('/api/v1/media', token=staff_token, data=jpeg, content_type='image/jpeg', extra={'X-Content-SHA256': hashlib.sha256(jpeg).hexdigest()})['mediaId']
-            def invitation():
-                ack = request('/api/v1/captures', {'clientId': 'e2e-' + secrets.token_hex(10), 'mediaId': media, 'locationId': location, 'menuItemId': item, 'captureTimeUtc': dt.datetime.now(dt.timezone.utc).isoformat()}, token=staff_token)
+            def invitation(dish_id=item):
+                ack = request('/api/v1/captures', {'clientId': 'e2e-' + secrets.token_hex(10), 'mediaId': media, 'locationId': location, 'menuItemId': dish_id, 'captureTimeUtc': dt.datetime.now(dt.timezone.utc).isoformat()}, token=staff_token)
                 return ack['guestUrl'].split('#', 1)[1]
             guest = invitation()
             subprocess.run(['bash', str(root / 'scripts/test-guest-e2e.sh')], env={**os.environ, 'SHELL_BASE_URL': base, 'GUEST_TOKEN': guest}, check=True)
             if args.keep_running:
                 # This token belongs only to a synthetic, isolated test capture.
-                (root / '.guest-e2e-browser.json').write_text(json.dumps({'baseUrl': base, 'guestToken': invitation()}) + '\n')
+                (root / '.guest-e2e-browser.json').write_text(json.dumps({'baseUrl': base, 'guestToken': invitation(), 'secondGuestToken': invitation(second_item), 'databasePath': str(work / 'data' / 'capsnap-server.db')}) + '\n')
                 print('Isolated browser fixture ready; synthetic token stored in .guest-e2e-browser.json.', flush=True)
                 while True:
                     time.sleep(60)

@@ -138,6 +138,29 @@ Playwright plus Chromium; it covers product switching, ordinary portal navigatio
 fragment removal, photo loading, private session cookies, rating/comment submission,
 confirmation and replay rejection. Stop the fixture with Ctrl+C after testing.
 
+Guest sessions now use an opaque, non-credential ID and a matching HttpOnly cookie
+scoped to `/api/v1/guest/sessions/<id>`. A tab retains only that ID for reload recovery;
+opening another invitation cannot redirect its photo or feedback to another plate.
+The real browser test also covers failed-response recovery, independent invitations,
+one in-flight submission, persisted destination, and completion focus.
+
+### UI and UX regression checks
+
+`node --test scripts/test-{home-route,insights-routes,invite-source,capture-source,shared-uiux}.mjs
+app/tests/history-uiux.test.mjs`, `node scripts/test-settings-source.mjs` and
+`python3 scripts/test-settings-sql.py` exercise route state and native-context regressions.
+Run the local store and sync host suites for exact aggregates, older-history access,
+atomic location/menu changes and durable greeting settings.
+
+For measured browser/accessibility checks, provide Playwright, Chromium and axe-core:
+`python3 scripts/test-uiux-browser.py --axe-script <axe.min.js> --output <evidence-dir>`.
+Add `--staff-base http://127.0.0.1:1420` only for a clearly labelled synthetic preview.
+`python3 scripts/test-staff-browser.py --output <evidence-dir>` exercises that preview's
+capture/review/history/Insights/invitation/menu controls. These checks do not certify
+Android camera hardware, native offline durability or actual background sync.
+The accessibility harness bypasses CSP only inside its test context; production CSP
+is unchanged. Set `AXE_SCRIPT=<axe.min.js>` for real Guest form accessibility checks.
+
 **Getting the APK and the Windows installers:**
 
 - **From GitHub Actions.** The Android workflow (`.github/workflows/android.yml`) builds a release APK for every

@@ -1,10 +1,19 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { bridge, type ImportDraft, type MenuItem } from "$lib/bridge";
 
-  // Paste a restaurant's own website, check the dishes found, save them as the menu (ONB-1).
-  // The server reads the site; nothing is saved until the owner presses save. Dishes have no
-  // photos here: each shows the plate placeholder until a plate is captured.
-  let { currentCount, onSaved }: { currentCount: number; onSaved: (menu: MenuItem[]) => void } = $props();
+  // The server drafts the menu; only an explicit, destination-bound save replaces it.
+  let {
+    currentCount,
+    destination,
+    onSaved,
+    onbusychange,
+  }: {
+    currentCount: number;
+    destination: string;
+    onSaved: (menu: MenuItem[]) => void;
+    onbusychange?: (busy: boolean) => void;
+  } = $props();
 
   // Word for word what the server expects (capsnap-sync's IMPORT_CONSENT; a test keeps them equal).
   const CONSENT =
@@ -12,14 +21,27 @@
 
   let siteUrl = $state("");
   let agreed = $state(false);
+  let confirmed = $state(false);
   let reading = $state(false);
   let saving = $state(false);
   let error = $state<string | null>(null);
   let done = $state<string | null>(null);
   let draft = $state<ImportDraft | null>(null);
+  let expectedLocationId = $state<string | null>(null);
+  let expectedServerUrl = $state<string | null>(null);
+  let draftDestination = $state("");
+  let generation = 0;
+  let disposed = false;
   // One row per dish found, so the owner can untick or rename before saving.
   let rows = $state<{ name: string; category: string; price: string | null; keep: boolean }[]>([]);
 
+  onDestroy(() => {
+    disposed = true;
+    generation += 1;
+    onbusychange?.(false);
+  });
+
+  const current = (request: number) => !disposed && request === generation;
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
   const kept = $derived(rows.filter((r) => r.keep && r.name.trim()));
   const groups = $derived.by(() => {
@@ -34,47 +56,94 @@
 
   async function read(event: SubmitEvent) {
     event.preventDefault();
+    if (disposed || reading || saving || !agreed || !siteUrl.trim()) return;
+    const request = ++generation;
+    const url = siteUrl.trim();
+    const target = destination;
     reading = true;
+    onbusychange?.(true);
     error = null;
     done = null;
     draft = null;
     rows = [];
+    confirmed = false;
+    expectedLocationId = null;
+    expectedServerUrl = null;
     try {
-      const found = await bridge.previewMenuImport(siteUrl.trim());
+      const profile = await bridge.profile();
+      if (!current(request)) return;
+      if (!profile.signedIn || profile.isDemo || !profile.locationId || !profile.serverUrl) {
+        throw new Error("Sign in and choose a restaurant location before reading a menu.");
+      }
+      const found = await bridge.previewMenuImport(url);
+      if (!current(request)) return;
+      if (destination !== target) throw new Error("Restaurant or location changed. Read the menu again for the current destination.");
+      expectedLocationId = profile.locationId;
+      expectedServerUrl = profile.serverUrl;
+      draftDestination = target;
       draft = found;
       rows = found.menu.map((d) => ({ name: d.name, category: d.category, price: d.price, keep: true }));
     } catch (e) {
-      error = message(e);
+      if (current(request)) error = message(e);
     } finally {
-      reading = false;
+      if (current(request)) {
+        reading = false;
+        onbusychange?.(false);
+      }
     }
   }
 
   async function save() {
+    if (disposed || reading || saving || !draft || !confirmed || kept.length === 0 || !expectedLocationId || !expectedServerUrl) return;
+    const request = ++generation;
+    const locationId = expectedLocationId;
+    const serverUrl = expectedServerUrl;
+    const target = draftDestination;
+    const items = kept.map((r) => ({ name: r.name.trim(), category: r.category }));
     saving = true;
+    onbusychange?.(true);
     error = null;
+    done = null;
     try {
-      const menu = await bridge.saveMenuImport(kept.map((r) => ({ name: r.name.trim(), category: r.category })));
-      done = `Saved ${menu.length} dishes as this restaurant's menu.`;
+      const profile = await bridge.profile();
+      if (!current(request)) return;
+      if (!profile.signedIn || profile.isDemo || profile.serverUrl !== serverUrl || profile.locationId !== locationId || destination !== target) {
+        throw new Error("Restaurant or location changed. Nothing was saved. Discard this draft and read the menu again for the current destination.");
+      }
+      const menu = await bridge.saveMenuImport(items, locationId);
+      if (!current(request)) return;
+      done = `Saved ${menu.length} dishes as the menu for ${target}.`;
       draft = null;
       rows = [];
       siteUrl = "";
       agreed = false;
+      confirmed = false;
+      expectedLocationId = null;
+      expectedServerUrl = null;
       onSaved(menu);
     } catch (e) {
-      error = message(e);
+      if (current(request)) error = message(e);
     } finally {
-      saving = false;
+      if (current(request)) {
+        saving = false;
+        onbusychange?.(false);
+      }
     }
   }
 
   function discard() {
+    if (disposed || reading || saving) return;
+    generation += 1;
     draft = null;
     rows = [];
+    confirmed = false;
+    expectedLocationId = null;
+    expectedServerUrl = null;
+    error = null;
   }
 </script>
 
-<div class="card pad import">
+<div class="card pad import" aria-busy={reading || saving}>
   <p class="big">Menu from a website</p>
   <p class="muted">Paste the restaurant's own website. CapSnap finds the dishes and you check them before they're saved.</p>
 
@@ -82,13 +151,13 @@
     <label class="field">
       <span>Restaurant website</span>
       <input type="url" inputmode="url" autocapitalize="none" spellcheck="false" autocomplete="url"
-        placeholder="https://yourrestaurant.com" bind:value={siteUrl} required />
+        placeholder="https://yourrestaurant.com" bind:value={siteUrl} required disabled={reading || saving} />
     </label>
     <label class="consent">
-      <input type="checkbox" bind:checked={agreed} />
+      <input type="checkbox" bind:checked={agreed} disabled={reading || saving} />
       <span>{CONSENT}</span>
     </label>
-    <button class="btn outline" type="submit" disabled={reading || !agreed || !siteUrl.trim()}>
+    <button class="btn outline" type="submit" disabled={reading || saving || !agreed || !siteUrl.trim()}>
       {reading ? "Reading the website…" : "Read the menu"}
     </button>
   </form>
@@ -106,8 +175,8 @@
         <h3 class="course">{g.category}</h3>
         {#each g.rows as r, i (g.category + i)}
           <div class="dish" class:off={!r.keep}>
-            <input type="checkbox" bind:checked={r.keep} aria-label={`Keep ${r.name}`} />
-            <input class="name" type="text" maxlength="120" bind:value={r.name} aria-label="Dish name" disabled={!r.keep} />
+            <input type="checkbox" bind:checked={r.keep} aria-label={`Keep ${r.name}`} disabled={reading || saving} />
+            <input class="name" type="text" maxlength="120" bind:value={r.name} aria-label="Dish name" disabled={reading || saving || !r.keep} />
             {#if r.price}<span class="price">{r.price}</span>{/if}
           </div>
         {/each}
@@ -117,17 +186,23 @@
       {#if rows.length}
         <p class="note muted">
           {currentCount
-            ? `This replaces the ${currentCount} dishes on the menu now. Plates already taken keep their dish name.`
-            : "These become this restaurant's menu."}
+            ? `This replaces the ${currentCount} dishes on the menu for ${draftDestination}. Plates already taken keep their dish name.`
+            : `These become the menu for ${draftDestination}.`}
         </p>
+        <label class="consent">
+          <input type="checkbox" bind:checked={confirmed} disabled={reading || saving} />
+          <span>{currentCount
+            ? `I confirm: replace the menu for ${draftDestination} with these dishes.`
+            : `I confirm: save these dishes as the menu for ${draftDestination}.`}</span>
+        </label>
         <div class="actions">
-          <button class="btn primary" onclick={save} disabled={saving || kept.length === 0}>
+          <button class="btn primary" onclick={save} disabled={reading || saving || !confirmed || kept.length === 0}>
             {saving ? "Saving…" : `Save ${kept.length} dishes`}
           </button>
-          <button class="btn outline" onclick={discard} disabled={saving}>Discard</button>
+          <button class="btn outline" onclick={discard} disabled={reading || saving}>Discard</button>
         </div>
       {:else}
-        <button class="btn outline" onclick={discard}>Close</button>
+        <button class="btn outline" onclick={discard} disabled={reading || saving}>Close</button>
       {/if}
     </div>
   {/if}
@@ -143,6 +218,8 @@
     gap: 8px;
   }
   .field input[type="url"] {
+    min-width: 0;
+    width: 100%;
     min-height: var(--tap);
     padding: 0 14px;
     border-radius: var(--radius);
@@ -155,10 +232,12 @@
   }
   .consent {
     display: grid;
-    grid-template-columns: 24px 1fr;
+    grid-template-columns: 24px minmax(0, 1fr);
     gap: 12px;
     align-items: start;
+    min-height: 44px;
     font-size: 14.5px;
+    overflow-wrap: anywhere;
     cursor: pointer;
   }
   .consent input {
@@ -171,6 +250,8 @@
     display: grid;
     gap: 8px;
     margin-top: 6px;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .course {
     margin: 10px 0 0;
@@ -181,7 +262,7 @@
   }
   .dish {
     display: grid;
-    grid-template-columns: 24px 1fr auto;
+    grid-template-columns: 24px minmax(0, 1fr) auto;
     gap: 10px;
     align-items: center;
   }
@@ -191,6 +272,8 @@
     accent-color: var(--select);
   }
   .dish .name {
+    min-width: 0;
+    width: 100%;
     min-height: 44px;
     padding: 0 12px;
     border-radius: var(--radius);
@@ -208,7 +291,7 @@
   }
   .actions {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 10px;
   }
   .note {

@@ -33,18 +33,22 @@ import json, sys
 view = json.load(open(sys.argv[1]))
 assert view.get('dishName') and view.get('locationName') and view.get('hasPhoto') is True
 PY
-expect "$(request "$SHELL_BASE_URL/api/v1/guest/photo" -b "$COOKIE_JAR")" 200 'authenticated dish photo loads'
+SESSION_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sessionId"])' "$TMP_DIR/response")
+[[ "$SESSION_ID" =~ ^[a-f0-9-]{36}$ ]] || { echo 'FAIL: invalid session ID'; exit 1; }
+GUEST_BASE="$SHELL_BASE_URL/api/v1/guest/sessions/$SESSION_ID"
+expect "$(request "$GUEST_BASE" -b "$COOKIE_JAR")" 200 'unanswered session resumes without an invitation token'
+expect "$(request "$GUEST_BASE/photo" -b "$COOKIE_JAR")" 200 'authenticated dish photo loads'
 test -s "$TMP_DIR/response"
-expect "$(request "$SHELL_BASE_URL/api/v1/guest/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data '{"rating":0}')" 400 'rating outside 1–5 rejected without consuming invitation'
+expect "$(request "$GUEST_BASE/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data '{"rating":0}')" 400 'rating outside 1–5 rejected without consuming invitation'
 long_comment=$(python3 -c 'import json; print(json.dumps({"rating":5,"comment":"x"*2001}))')
-expect "$(request "$SHELL_BASE_URL/api/v1/guest/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data "$long_comment")" 400 'oversized private comment rejected'
+expect "$(request "$GUEST_BASE/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data "$long_comment")" 400 'oversized private comment rejected'
 feedback=$(python3 -c 'import json,sys; print(json.dumps({"rating":int(sys.argv[1]),"comment":sys.argv[2]}))' "$RATING" "$COMMENT")
-expect "$(request "$SHELL_BASE_URL/api/v1/guest/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data "$feedback")" 201 'private rating and comment stored'
+expect "$(request "$GUEST_BASE/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data "$feedback")" 201 'private rating and comment stored'
 python3 - "$TMP_DIR/response" <<'PY'
 import json,sys
 assert json.load(open(sys.argv[1])).get('received') is True
 PY
-expect "$(request "$SHELL_BASE_URL/api/v1/guest/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data "$feedback")" 404 'duplicate submission rejected'
+expect "$(request "$GUEST_BASE/feedback" -b "$COOKIE_JAR" -H 'content-type: application/json' --data "$feedback")" 404 'duplicate submission rejected'
 expect "$(request "$SHELL_BASE_URL/api/v1/guest/session" -H 'content-type: application/json' --data "{\"token\":\"$GUEST_TOKEN\"}")" 404 'consumed invitation cannot be replayed'
-expect "$(request "$SHELL_BASE_URL/api/v1/guest/photo" -b "$COOKIE_JAR")" 404 'photo inaccessible after feedback'
+expect "$(request "$GUEST_BASE/photo" -b "$COOKIE_JAR")" 404 'photo inaccessible after feedback'
 echo 'Guest HTTP end-to-end workflow passed.'

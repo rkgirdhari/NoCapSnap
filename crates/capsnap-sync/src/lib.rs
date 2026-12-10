@@ -400,41 +400,71 @@ pub async fn sign_in(
             "this account has no location yet; ask your manager".into(),
         ));
     }
-    store.set_setting(Setting::ServerUrl, server.base()).await?;
-    store
-        .set_setting(Setting::SessionToken, &signed.token)
-        .await?;
-    store
-        .set_setting(Setting::SessionExpiresAt, &signed.expires_at)
-        .await?;
-    apply_me(store, &signed.me).await?;
-    refresh_menu(store).await?;
+    let location = preferred_location(store, &signed.me).await?;
+    if let Err(error) = apply_me(
+        store,
+        &signed.me,
+        &location,
+        &server,
+        &signed.token,
+        &[
+            (Setting::ServerUrl, server.base()),
+            (Setting::SessionToken, &signed.token),
+            (Setting::SessionExpiresAt, &signed.expires_at),
+        ],
+    )
+    .await
+    {
+        let token = signed.token.clone();
+        let _ = blocking(move || server.sign_out(&token)).await;
+        return Err(error);
+    }
     Ok(signed)
 }
 
-async fn apply_me(store: &LocalStore, me: &Me) -> Result<(), SyncError> {
-    store.set_setting(Setting::StaffId, &me.staff.id).await?;
-    store
-        .set_setting(Setting::StaffRole, &me.staff.role)
-        .await?;
-    store
-        .set_setting(Setting::StaffDisplayName, &me.staff.display_name)
-        .await?;
-    store
-        .set_setting(Setting::OrganizationName, &me.organization.name)
-        .await?;
+async fn preferred_location(store: &LocalStore, me: &Me) -> Result<RemoteLocation, SyncError> {
     let current = store.setting(Setting::LocationId).await?;
-    let location = me
-        .locations
+    me.locations
         .iter()
         .find(|l| Some(&l.id) == current.as_ref())
         .or_else(|| me.locations.first())
-        .ok_or_else(|| SyncError::SignInRefused("this account has no location".into()))?;
-    store.set_setting(Setting::LocationId, &location.id).await?;
-    store
-        .set_setting(Setting::LocationName, &location.name)
-        .await?;
-    Ok(())
+        .cloned()
+        .ok_or_else(|| SyncError::SignInRefused("this account has no location".into()))
+}
+
+async fn apply_me(
+    store: &LocalStore,
+    me: &Me,
+    location: &RemoteLocation,
+    server: &Server,
+    token: &str,
+    extra_settings: &[(Setting, &str)],
+) -> Result<(), SyncError> {
+    let (server, token, id) = (server.clone(), token.to_owned(), location.id.clone());
+    // No persisted identity/location/cache changes until the target menu succeeds.
+    let items = blocking(move || server.menu(&token, &id)).await?;
+    store.preserve_legacy_greeting().await?;
+    let mut settings = vec![
+        (Setting::StaffId, me.staff.id.as_str()),
+        (Setting::StaffRole, me.staff.role.as_str()),
+        (Setting::StaffDisplayName, me.staff.display_name.as_str()),
+        (Setting::OrganizationName, me.organization.name.as_str()),
+        (Setting::LocationId, location.id.as_str()),
+        (Setting::LocationName, location.name.as_str()),
+    ];
+    settings.extend_from_slice(extra_settings);
+    cache_menu(store, &location.id, &items, &settings).await
+}
+
+async fn read_me(store: &LocalStore, server: &Server, token: &str) -> Result<Me, SyncError> {
+    let (server, token) = (server.clone(), token.to_owned());
+    match blocking(move || server.me(&token)).await {
+        Err(SyncError::SignedOut) => {
+            forget_session(store).await?;
+            Err(SyncError::SignedOut)
+        }
+        other => other,
+    }
 }
 
 /// Re-reads who we are and the current location's menu (on app start, after
@@ -443,38 +473,49 @@ pub async fn refresh(store: &LocalStore) -> Result<Vec<RemoteLocation>, SyncErro
     let Some((server, token)) = session(store).await? else {
         return Err(SyncError::SignedOut);
     };
-    let me = match blocking(move || server.me(&token)).await {
-        Err(SyncError::SignedOut) => {
+    let me = read_me(store, &server, &token).await?;
+    let location = preferred_location(store, &me).await?;
+    if let Err(error) = apply_me(store, &me, &location, &server, &token, &[]).await {
+        if error == SyncError::SignedOut {
             forget_session(store).await?;
-            return Err(SyncError::SignedOut);
         }
-        other => other?,
-    };
-    apply_me(store, &me).await?;
-    refresh_menu(store).await?;
+        return Err(error);
+    }
     Ok(me.locations)
+}
+
+/// Validates access without first committing a refresh of another location.
+/// Native callers hold their shared sync/session mutex for the entire operation.
+pub async fn choose_location_id(store: &LocalStore, location_id: &str) -> Result<(), SyncError> {
+    let (server, token) = session(store).await?.ok_or(SyncError::SignedOut)?;
+    let me = read_me(store, &server, &token).await?;
+    let location = me
+        .locations
+        .iter()
+        .find(|l| l.id == location_id)
+        .ok_or_else(|| SyncError::Local("that location isn't available to you".into()))?;
+    if let Err(error) = apply_me(store, &me, location, &server, &token, &[]).await {
+        if error == SyncError::SignedOut {
+            forget_session(store).await?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub async fn choose_location(
     store: &LocalStore,
     location: &RemoteLocation,
 ) -> Result<(), SyncError> {
-    store.set_setting(Setting::LocationId, &location.id).await?;
-    store
-        .set_setting(Setting::LocationName, &location.name)
-        .await?;
-    refresh_menu(store).await
+    choose_location_id(store, &location.id).await
 }
 
-async fn refresh_menu(store: &LocalStore) -> Result<(), SyncError> {
-    let (Some((server, token)), Some(location)) = (
-        session(store).await?,
-        store.setting(Setting::LocationId).await?,
-    ) else {
-        return Ok(());
-    };
-    let loc = location.clone();
-    let items = blocking(move || server.menu(&token, &loc)).await?;
+async fn cache_menu(
+    store: &LocalStore,
+    location: &str,
+    items: &[RemoteMenuItem],
+    settings: &[(Setting, &str)],
+) -> Result<(), SyncError> {
     let rows: Vec<NewMenuItem<'_>> = items
         .iter()
         .map(|i| NewMenuItem {
@@ -485,7 +526,7 @@ async fn refresh_menu(store: &LocalStore) -> Result<(), SyncError> {
         })
         .collect();
     store
-        .replace_menu(&location, MenuSource::Server, &rows)
+        .replace_menu_and_settings(location, MenuSource::Server, &rows, settings)
         .await?;
     Ok(())
 }
@@ -499,15 +540,42 @@ pub async fn import_preview(store: &LocalStore, site_url: &str) -> Result<Import
     blocking(move || server.import_site(&token, &url)).await
 }
 
-/// Saves the reviewed menu for the current location, then refreshes this phone's copy of it.
+/// Compatibility entry point for core callers that create and save their menu in
+/// one operation. Review UIs must use save_menu_for_location with the draft's id.
 pub async fn save_menu(store: &LocalStore, items: Vec<MenuChoice>) -> Result<(), SyncError> {
-    let (server, token) = session(store).await?.ok_or(SyncError::SignedOut)?;
+    session(store).await?.ok_or(SyncError::SignedOut)?;
     let location = store
         .setting(Setting::LocationId)
         .await?
         .ok_or_else(|| SyncError::Local("no location is selected on this phone".into()))?;
-    blocking(move || server.replace_menu(&token, &location, &items).map(|_| ())).await?;
-    refresh_menu(store).await
+    save_menu_for_location(store, items, &location).await
+}
+
+/// Saves only to the location reviewed by the caller. Native commands hold the
+/// sync/session mutex from this check through HTTP save and local cache commit.
+pub async fn save_menu_for_location(
+    store: &LocalStore,
+    items: Vec<MenuChoice>,
+    expected_location_id: &str,
+) -> Result<(), SyncError> {
+    let (server, token) = session(store).await?.ok_or(SyncError::SignedOut)?;
+    let location = store.setting(Setting::LocationId).await?;
+    if location.as_deref() != Some(expected_location_id) || expected_location_id.is_empty() {
+        return Err(SyncError::Local(
+            "the location changed; read and review the menu for the selected location again".into(),
+        ));
+    }
+    let id = expected_location_id.to_owned();
+    let saved = match blocking(move || server.replace_menu(&token, &id, &items)).await {
+        Err(SyncError::SignedOut) => {
+            forget_session(store).await?;
+            return Err(SyncError::SignedOut);
+        }
+        other => other?,
+    };
+    // The save response is authoritative. A second GET could fail after the
+    // server already committed, leaving the UI falsely reporting a rejected save.
+    cache_menu(store, expected_location_id, &saved, &[]).await
 }
 
 /// Signs out on the server (best effort) and here. Captures stay on the phone;
@@ -520,11 +588,13 @@ pub async fn sign_out(store: &LocalStore) -> Result<(), SyncError> {
 }
 
 async fn forget_session(store: &LocalStore) -> Result<(), SyncError> {
+    store.preserve_legacy_greeting().await?;
     for key in [
         Setting::SessionToken,
         Setting::SessionExpiresAt,
         Setting::StaffId,
         Setting::StaffRole,
+        Setting::StaffDisplayName,
         Setting::OrganizationName,
         Setting::LocationId,
         Setting::LocationName,

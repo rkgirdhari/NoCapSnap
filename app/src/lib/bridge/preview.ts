@@ -26,8 +26,10 @@ export function createPreviewBridge(): Bridge {
   let serverMenu: MenuItem[] = menu.map((m) => ({ ...m, id: m.id.replace("demo-", "srv-"), source: "server" }));
 
   let displayName: string | null = null;
+  let hasGreetingOverride = false;
   const signedOut = (): Profile => ({
     displayName,
+    accountDisplayName: null,
     locationId: LOCATION_ID,
     locationName: "Atelier No. 8",
     isDemo: true,
@@ -73,6 +75,16 @@ export function createPreviewBridge(): Bridge {
   }
 
   const copy = (r: CaptureRecord): CaptureRecord => ({ ...r });
+  // SQLite BINARY compares UTF-8 names by code point, not UTF-16 code unit.
+  const compareDishNames = (a: string, b: string): number => {
+    const left = Array.from(a);
+    const right = Array.from(b);
+    for (let i = 0; i < Math.min(left.length, right.length); i++) {
+      const order = left[i].codePointAt(0)! - right[i].codePointAt(0)!;
+      if (order) return order;
+    }
+    return left.length - right.length;
+  };
 
   return {
     mode: "preview",
@@ -92,6 +104,7 @@ export function createPreviewBridge(): Bridge {
     },
     async setDisplayName(name) {
       displayName = name.trim() || null;
+      hasGreetingOverride = true;
       profile.displayName = displayName;
       return { ...profile };
     },
@@ -116,7 +129,10 @@ export function createPreviewBridge(): Bridge {
       };
       return draft;
     },
-    async saveMenuImport(items) {
+    async saveMenuImport(items, expectedLocationId) {
+      if (!profile.signedIn) throw new Error("sign in again to sync");
+      if (profile.role !== "admin" && profile.role !== "manager") throw new Error("your role can't do that");
+      if (!expectedLocationId || profile.locationId !== expectedLocationId) throw new Error("the location changed; review the menu again before saving");
       if (!items.length) throw new Error("send at least one dish; an empty menu would wipe the current one");
       serverMenu = items.map((m, i) => ({ id: `srv-import-${i}`, name: m.name, category: m.category, source: "server" }));
       return serverMenu.map((m) => ({ ...m }));
@@ -153,8 +169,45 @@ export function createPreviewBridge(): Bridge {
       records.unshift(record);
       return copy(record);
     },
-    async list(limit = 200) {
-      return records.slice(0, limit).map(copy);
+    async list(limit = 200, offset = 0) {
+      const size = Math.min(1000, Math.max(1, Math.trunc(limit)));
+      const start = Math.max(0, Math.trunc(offset));
+      // Stable sort retains newest insertion first when capture times tie,
+      // matching the store's capture_time_utc DESC, id DESC ordering.
+      return [...records]
+        .sort((a, b) => a.capturedAt < b.capturedAt ? 1 : a.capturedAt > b.capturedAt ? -1 : 0)
+        .slice(start, start + size).map(copy);
+    },
+    async activity(dayStart, dayEnd, weekStart, now) {
+      const [dayFrom, dayTo, weekFrom, until] = [dayStart, dayEnd, weekStart, now].map(Date.parse);
+      if (![dayFrom, dayTo, weekFrom, until].every(Number.isFinite) || dayFrom >= dayTo || weekFrom > until) {
+        throw new Error("activity bounds must be valid dates in chronological order");
+      }
+      let today = 0;
+      let week = 0;
+      let pending = 0;
+      let lastSynced: string | null = null;
+      let latestAck = -Infinity;
+      const dishes = new Map<string, number>();
+      for (const r of records) {
+        const at = Date.parse(r.capturedAt);
+        if (at >= dayFrom && at < dayTo) today++;
+        if (at >= weekFrom && at <= until) {
+          week++;
+          const name = r.dishName ?? "Unlabelled dish";
+          dishes.set(name, (dishes.get(name) ?? 0) + 1);
+        }
+        if (r.syncState === "pending" && r.locationId !== null && r.locationId !== LOCATION_ID) pending++;
+        const ack = r.syncedAt === null ? NaN : Date.parse(r.syncedAt);
+        if (r.syncState === "synced" && ack > latestAck) {
+          latestAck = ack;
+          lastSynced = r.syncedAt;
+        }
+      }
+      const mostCaptured = [...dishes].map(([name, count]) => ({ name, count }))
+        .sort((a, b) => b.count - a.count || compareDishNames(a.name, b.name))
+        .slice(0, 3);
+      return { today, week, mostCaptured, pending, lastSynced, total: records.length };
     },
     async get(clientId) {
       const r = records.find((x) => x.clientId === clientId);
@@ -172,8 +225,10 @@ export function createPreviewBridge(): Bridge {
       if (!serverUrl.trim() || !login.trim() || !password) throw new Error("server address, sign-in name and password are required");
       // Preview only: a sign-in name starting "ada" or "admin" is an admin, anything else is a server.
       const manager = /^(ada|admin)/i.test(login.trim());
+      const accountDisplayName = manager ? "Ada" : "Maya";
       profile = {
-        displayName: manager ? "Ada" : "Maya",
+        displayName: hasGreetingOverride ? displayName : accountDisplayName,
+        accountDisplayName,
         locationId: serverLocation.id,
         locationName: serverLocation.name,
         isDemo: false,
@@ -182,7 +237,6 @@ export function createPreviewBridge(): Bridge {
         organizationName: "Atelier No. 8",
         role: manager ? "admin" : "server",
       };
-      displayName = manager ? "Ada" : "Maya";
       return { profile: { ...profile }, locations: [serverLocation] };
     },
     async openPrivacyPolicy() {

@@ -72,6 +72,8 @@ impl MenuSource {
 /// into a place where guest data could be parked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
+    /// Device-only greeting override; StaffDisplayName is the server account identity.
+    GreetingName,
     StaffDisplayName,
     LocationId,
     LocationName,
@@ -87,6 +89,7 @@ pub enum Setting {
 impl Setting {
     pub fn key(self) -> &'static str {
         match self {
+            Setting::GreetingName => "greeting_name",
             Setting::StaffDisplayName => "staff_display_name",
             Setting::LocationId => "location_id",
             Setting::LocationName => "location_name",
@@ -132,6 +135,19 @@ impl LocalStore {
         source: MenuSource,
         items: &[NewMenuItem<'_>],
     ) -> Result<(), sqlx::Error> {
+        self.replace_menu_and_settings(location_id, source, items, &[])
+            .await
+    }
+
+    /// Commits a fetched menu and its session/location context together. A failed
+    /// row or setting write leaves both the previous context and cache untouched.
+    pub async fn replace_menu_and_settings(
+        &self,
+        location_id: &str,
+        source: MenuSource,
+        items: &[NewMenuItem<'_>],
+        settings: &[(Setting, &str)],
+    ) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM menu_items WHERE location_id = ?")
             .bind(location_id)
@@ -149,6 +165,16 @@ impl LocalStore {
             .bind(order as i64)
             .bind(item.is_active)
             .bind(source.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (key, value) in settings {
+            sqlx::query(
+                "INSERT INTO settings (key, value) VALUES (?, ?)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(key.key())
+            .bind(value)
             .execute(&mut *tx)
             .await?;
         }
@@ -186,6 +212,21 @@ impl LocalStore {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(|r| r.0))
+    }
+
+    /// Preserve the last legacy greeting before session refresh overwrites the
+    /// account-name key. Never replace a newer override, even an explicitly blank one.
+    pub async fn preserve_legacy_greeting(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO settings (key, value)
+             SELECT ?, value FROM settings WHERE key = ?
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(Setting::GreetingName.key())
+        .bind(Setting::StaffDisplayName.key())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn set_setting(&self, key: Setting, value: &str) -> Result<(), sqlx::Error> {

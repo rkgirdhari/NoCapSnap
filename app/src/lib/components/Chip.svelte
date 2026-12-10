@@ -1,8 +1,8 @@
 <script lang="ts">
   import type { SyncState } from "$lib/bridge";
   import Icon from "./Icon.svelte";
-  // The mockup's chip, carrying the spec's words (Spec §3, owner default M5):
-  // staff must never mistake a pending capture for a ready QR.
+  // Sync state alone does not establish a usable guest link or its expiry.
+  // The invitation screen checks link availability; this chip stays neutral.
   // Demo captures (made while signed out) never sync, so they say so instead.
   let { state, demo = false }: { state: SyncState; demo?: boolean } = $props();
 </script>
@@ -11,8 +11,8 @@
   <span class="chip demo"><Icon name="plate" size={16} /> Demo · stays on this phone</span>
 {:else}
   <span class="chip {state}">
-    <Icon name={state === "synced" ? "qr" : "hourglass"} size={16} />
-    {state === "synced" ? "Synced · QR ready" : "Saved offline · QR not ready"}
+    <Icon name={state === "synced" ? "check" : "hourglass"} size={16} />
+    {state === "synced" ? "Synced" : "Saved offline · QR not ready"}
   </span>
 {/if}
 

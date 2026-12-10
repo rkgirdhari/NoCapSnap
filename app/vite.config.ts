@@ -13,8 +13,9 @@ export default defineConfig({
     host: host || "127.0.0.1",
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
     proxy: {
-      "/api": { target: backend, changeOrigin: false },
-      "/g": { target: backend, changeOrigin: false },
+      "^/api(?:/|$)": { target: backend, changeOrigin: false },
+      "^/g(?:/|$)": { target: backend, changeOrigin: false },
+      "^/privacy$": { target: backend, changeOrigin: false },
     },
     watch: { ignored: ["**/src-tauri/**"] },
   },

@@ -7,7 +7,7 @@
 
 <svelte:head>
   <title>Restaurant · No Cap Snap</title>
-  <meta name="description" content="The No Cap Snap restaurant web entrypoint. Capture, offline history, and insights are staff features in the native Android app." />
+  <meta name="description" content="The No Cap Snap restaurant web entrypoint. Capture, offline history, and device-local capture insights are staff features in the native Android app." />
 </svelte:head>
 
 <TopBar label="Restaurant" />
@@ -22,7 +22,7 @@
     <div class="hero-copy">
       <span class="eyebrow">Native staff app</span>
       <h2 id="restaurant-title">From the pass to the table, on your staff device.</h2>
-      <p>Capture, offline history, insights, and QR-ready guest invitations run in the native Android app. This web entrypoint does not access your device store or camera.</p>
+      <p>Capture, offline history, device-local capture insights, and QR-ready guest invitations run in the native Android app. This web entrypoint does not access your device store or camera.</p>
       <div class="actions">
         {#if bridge.mode === "device"}
           <a class="btn primary" href="/">Open staff workspace <Icon name="chevron-right" size={18} /></a>
@@ -44,11 +44,11 @@
     {#if bridge.mode === "device"}
       <a class="tile" href="/capture"><Icon name="camera" size={22} /><strong>Capture</strong><span>Document the plate as served.</span></a>
       <a class="tile" href="/history"><Icon name="history" size={22} /><strong>History</strong><span>See what is waiting to sync.</span></a>
-      <a class="tile" href="/insights"><Icon name="insights" size={22} /><strong>Insights</strong><span>Read private guest feedback.</span></a>
+      <a class="tile" href="/insights"><Icon name="insights" size={22} /><strong>Insights</strong><span>See this device’s capture counts and most-captured dishes.</span></a>
     {:else}
       <div class="tile"><Icon name="camera" size={22} /><strong>Capture</strong><span>Photograph and save plates in the Android app.</span></div>
       <div class="tile"><Icon name="history" size={22} /><strong>History</strong><span>Review your device's offline captures in the Android app.</span></div>
-      <div class="tile"><Icon name="insights" size={22} /><strong>Insights</strong><span>Read private guest feedback in the Android staff workspace.</span></div>
+      <div class="tile"><Icon name="insights" size={22} /><strong>Insights</strong><span>See device-local capture counts and most-captured dishes in the Android app.</span></div>
     {/if}
   </section>
 

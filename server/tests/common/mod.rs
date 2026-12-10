@@ -311,11 +311,21 @@ pub fn cookie(resp: &Resp) -> String {
     set.split(';').next().unwrap().to_owned()
 }
 
+pub fn guest_path(cookie: &str, suffix: &str) -> String {
+    let id = cookie
+        .split_once('=')
+        .unwrap()
+        .0
+        .strip_prefix("capsnap_guest_")
+        .unwrap();
+    format!("/api/v1/guest/sessions/{id}{suffix}")
+}
+
 pub async fn feedback(app: &Router, cookie: &str, body: Value) -> Resp {
     call(
         app,
         Method::POST,
-        "/api/v1/guest/feedback",
+        &guest_path(cookie, "/feedback"),
         &[("content-type", "application/json"), ("cookie", cookie)],
         Body::from(body.to_string()),
     )

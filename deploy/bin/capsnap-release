@@ -36,6 +36,14 @@ wait_healthy() {
     return 1
 }
 
+# Explicit release switches must not inherit a failed build's start-rate limit.
+# Keep restart failure inside the checked branch so set -e cannot skip rollback.
+restart_healthy() {
+    systemctl reset-failed capsnap || return 1
+    systemctl restart capsnap || return 1
+    wait_healthy
+}
+
 # The release a link points at, or nothing if the link or its target is missing.
 target_of() {
     if [ -L "$1" ] && [ -d "$1" ]; then readlink -f "$1"; fi
@@ -69,8 +77,7 @@ switch_to() {
     new=$1
     old=$(target_of "$ROOT/current")
     point_current_at "$new"
-    systemctl restart capsnap
-    if wait_healthy; then
+    if restart_healthy; then
         if [ -n "$old" ] && [ "$old" != "$new" ]; then
             ln -sfn "$old" "$ROOT/previous"
         fi
@@ -81,8 +88,7 @@ switch_to() {
     echo "capsnap-release: $(basename "$new") failed its health check" >&2
     if [ -n "$old" ] && [ "$old" != "$new" ] && [ -x "$old/capsnap-server" ]; then
         point_current_at "$old"
-        systemctl restart capsnap
-        if wait_healthy; then
+        if restart_healthy; then
             echo "capsnap-release: switched back to $(basename "$old")" >&2
         else
             echo "capsnap-release: $(basename "$old") is not healthy either; see journalctl -u capsnap and journalctl --namespace=capsnap" >&2

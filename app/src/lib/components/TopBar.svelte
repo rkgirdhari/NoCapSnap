@@ -24,7 +24,7 @@
     {:else if back}
       <button class="back" onclick={back} aria-label="Back"><Icon name="arrow-left" size={26} stroke={1.5} /></button>
     {/if}
-    <span class="wordmark">NO CAP SNAP{#if label}<span class="label">&ensp;·&ensp;{label}</span>{/if}</span>
+    <span class="wordmark">NO CAP SNAP{#if label}<span class="label"><span class="separator" aria-hidden="true">&ensp;·&ensp;</span>{label}</span>{/if}</span>
   </div>
   {#if status}
     <NetStatus />
@@ -34,6 +34,7 @@
 <style>
   .bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -50,13 +51,16 @@
     align-items: center;
     gap: 14px;
     min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
   }
   .back {
     display: inline-grid;
     place-items: center;
+    flex: 0 0 44px;
+    min-width: 44px;
     width: 44px;
     height: 44px;
-    margin-left: -10px;
     padding: 0;
     border: 0;
     border-radius: 50%;
@@ -68,7 +72,10 @@
     font-size: 13px;
     font-weight: 500;
     letter-spacing: 0.3em;
-    white-space: nowrap;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.6;
     color: var(--text);
   }
   .label {
@@ -77,5 +84,13 @@
   .center .wordmark {
     font-size: 12px;
     letter-spacing: 0.24em;
+  }
+  @media (max-width: 420px) {
+    .label {
+      display: block;
+    }
+    .separator {
+      display: none;
+    }
   }
 </style>

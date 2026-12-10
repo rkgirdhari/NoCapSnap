@@ -98,6 +98,23 @@ pub struct Counts {
     pub synced: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct MostCaptured {
+    pub name: String,
+    pub count: i64,
+}
+
+/// Exact activity over the entire store, never over a limited History page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivitySummary {
+    pub today: i64,
+    pub week: i64,
+    pub most_captured: Vec<MostCaptured>,
+    pub pending: i64,
+    pub last_synced: Option<String>,
+    pub total: i64,
+}
+
 pub struct LocalStore {
     pool: SqlitePool,
 }
@@ -231,12 +248,80 @@ impl LocalStore {
 
     /// Newest first, for the History screen.
     pub async fn list_recent(&self, limit: i64) -> Result<Vec<Capture>, sqlx::Error> {
+        self.list_captures(limit, 0).await
+    }
+
+    /// Bounded pages of the complete history, with an insertion-id tie breaker.
+    pub async fn list_captures(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Capture>, sqlx::Error> {
         sqlx::query_as(select_captures!(
-            "ORDER BY capture_time_utc DESC, id DESC LIMIT ?"
+            "ORDER BY capture_time_utc DESC, id DESC LIMIT ? OFFSET ?"
         ))
-        .bind(limit)
+        .bind(limit.clamp(1, 1000))
+        .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
+    }
+
+    /// Day: [day_start, day_end). Rolling week and top three: [week_start, now].
+    /// julianday compares instants correctly even with differing UTC offsets.
+    pub async fn activity_summary(
+        &self,
+        day_start: &str,
+        day_end: &str,
+        week_start: &str,
+        now: &str,
+    ) -> Result<ActivitySummary, sqlx::Error> {
+        // Both queries share one read snapshot if a capture/ack arrives mid-read.
+        let mut tx = self.pool.begin().await?;
+        let (today, week, pending, last_synced, total): (i64, i64, i64, Option<String>, i64) =
+            sqlx::query_as(
+                "SELECT COUNT(*) FILTER (
+                            WHERE julianday(capture_time_utc) >= julianday(?)
+                              AND julianday(capture_time_utc) < julianday(?)),
+                        COUNT(*) FILTER (
+                            WHERE julianday(capture_time_utc) >= julianday(?)
+                              AND julianday(capture_time_utc) <= julianday(?)),
+                        COUNT(*) FILTER (
+                            WHERE sync_state = 'pending' AND location_id IS NOT NULL
+                              AND location_id <> ?),
+                        (SELECT synced_at_utc FROM captures
+                         WHERE sync_state = 'synced' AND julianday(synced_at_utc) IS NOT NULL
+                         ORDER BY julianday(synced_at_utc) DESC, id DESC LIMIT 1),
+                        COUNT(*)
+                 FROM captures",
+            )
+            .bind(day_start)
+            .bind(day_end)
+            .bind(week_start)
+            .bind(now)
+            .bind(DEMO_LOCATION_ID)
+            .fetch_one(&mut *tx)
+            .await?;
+        let most_captured = sqlx::query_as(
+            "SELECT COALESCE(dish_name, 'Unlabelled dish') AS name, COUNT(*) AS count
+             FROM captures
+             WHERE julianday(capture_time_utc) >= julianday(?)
+               AND julianday(capture_time_utc) <= julianday(?)
+             GROUP BY COALESCE(dish_name, 'Unlabelled dish')
+             ORDER BY count DESC, name COLLATE BINARY ASC LIMIT 3",
+        )
+        .bind(week_start)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ActivitySummary {
+            today,
+            week,
+            most_captured,
+            pending,
+            last_synced,
+            total,
+        })
     }
 
     pub async fn counts(&self) -> Result<Counts, sqlx::Error> {

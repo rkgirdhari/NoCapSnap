@@ -4,6 +4,7 @@ import type { Bridge } from "./types";
 
 export type {
   AppInfo,
+  ActivitySummary,
   Bridge,
   RemoteLocation,
   Session,
@@ -41,6 +42,7 @@ const noDevice: Bridge = {
   saveMenuImport: unavailable,
   ingest: unavailable,
   list: unavailable,
+  activity: unavailable,
   get: unavailable,
   media: unavailable,
   selftest: unavailable,

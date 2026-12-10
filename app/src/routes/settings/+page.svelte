@@ -10,6 +10,8 @@
   let menu = $state<MenuItem[]>([]);
   let status = $state<StoreStatus | null>(null);
   let name = $state("");
+  let nameDirty = $state(false);
+  let savingName = $state(false);
   let nameNote = $state<string | null>(null);
   let route = $state<CameraRoute>(cameraRoute());
   let check = $state<{ ok: boolean; text: string } | null>(null);
@@ -25,6 +27,12 @@
   let sessionNote = $state<string | null>(null);
   let locations = $state<RemoteLocation[]>([]);
   let syncing = $state(false);
+  let loading = $state(true);
+  let sessionBusy = $state(false);
+  let importBusy = $state(false);
+  const contextBusy = $derived(loading || signingIn || sessionBusy || syncing || importBusy);
+  let disposed = false;
+  let reconcileVersion = 0;
 
   let privacyNote = $state<string | null>(null);
 
@@ -39,95 +47,173 @@
 
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-  onMount(async () => {
-    try {
-      [info, profile, menu, status] = await Promise.all([
-        bridge.appInfo(),
-        bridge.profile(),
-        bridge.menu(),
-        bridge.status(),
-      ]);
-      name = profile.displayName ?? "";
-      serverUrl = profile.serverUrl ?? "";
-      if (profile.signedIn) {
-        const session = await bridge.refreshSession().catch(() => null);
-        if (session) {
-          profile = session.profile;
-          locations = session.locations;
-          menu = await bridge.menu();
-        } else {
-          profile = await bridge.profile(); // the server may have signed this phone out
-        }
-      }
-    } catch (e) {
-      error = message(e);
+  function applyProfile(next: Profile) {
+    if (profile?.serverUrl !== next.serverUrl || profile?.locationId !== next.locationId) menu = [];
+    profile = next;
+    if (!nameDirty) name = next.displayName ?? "";
+    if (next.signedIn || !serverUrl.trim()) serverUrl = next.serverUrl ?? "";
+    if (!next.signedIn) {
+      locations = [];
+      password = "";
     }
+  }
+
+  // Display local truth even offline; a sync event must not force another /me request.
+  // Apply successful reads independently so a menu/status error cannot hide revoked sign-in.
+  async function reconcileLocal() {
+    const version = ++reconcileVersion;
+    const results = await Promise.allSettled([bridge.profile(), bridge.menu(), bridge.status()]);
+    if (disposed || version !== reconcileVersion) return;
+    const [nextProfile, nextMenu, nextStatus] = results;
+    if (nextProfile.status === "fulfilled") applyProfile(nextProfile.value);
+    if (nextMenu.status === "fulfilled") menu = nextMenu.value;
+    if (nextStatus.status === "fulfilled") status = nextStatus.value;
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+
+  async function reconcileAfterAction() {
+    try {
+      await reconcileLocal();
+    } catch (e) {
+      sessionNote ??= message(e);
+    }
+  }
+
+  function importBusyChanged(busy: boolean) {
+    importBusy = busy;
+    // A save can clear a revoked session even when no outbox sync ran.
+    if (!busy && !disposed) void reconcileAfterAction();
+  }
+
+  onMount(() => {
+    disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    void bridge.onSyncUpdated(() => {
+      if (!disposed) void reconcileAfterAction();
+    }).then((stop) => {
+      if (disposed) stop();
+      else unsubscribe = stop;
+    }).catch((e) => {
+      if (!disposed) error = message(e);
+    });
+
+    void (async () => {
+      try {
+        info = await bridge.appInfo();
+        await reconcileLocal();
+        if (!disposed && profile?.signedIn) {
+          try {
+            const session = await bridge.refreshSession();
+            if (!disposed) {
+              applyProfile(session.profile);
+              locations = session.locations;
+            }
+          } catch (e) {
+            if (!disposed) sessionNote = message(e);
+          } finally {
+            await reconcileAfterAction();
+          }
+        }
+      } catch (e) {
+        if (!disposed) error = message(e);
+      } finally {
+        if (!disposed) loading = false;
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      ++reconcileVersion;
+      unsubscribe?.();
+    };
   });
 
   async function signIn(event: SubmitEvent) {
     event.preventDefault();
+    if (contextBusy) return;
     signingIn = true;
     sessionNote = null;
     try {
       const session = await bridge.signIn(serverUrl, login, password);
-      profile = session.profile;
+      applyProfile(session.profile);
       locations = session.locations;
-      name = profile.displayName ?? "";
-      menu = await bridge.menu();
       password = "";
       sessionNote = "Signed in. Plates now sync to your restaurant.";
     } catch (e) {
       sessionNote = message(e);
     } finally {
+      await reconcileAfterAction();
       signingIn = false;
     }
   }
 
   async function signOut() {
+    if (contextBusy) return;
+    sessionBusy = true;
     sessionNote = null;
     try {
-      profile = await bridge.signOut();
+      applyProfile(await bridge.signOut());
       locations = [];
-      menu = await bridge.menu();
       sessionNote = "Signed out. Plates already on this phone stay here.";
     } catch (e) {
       sessionNote = message(e);
+    } finally {
+      await reconcileAfterAction();
+      sessionBusy = false;
     }
   }
 
   async function pickLocation(event: Event) {
-    const id = (event.currentTarget as HTMLSelectElement).value;
+    const select = event.currentTarget as HTMLSelectElement;
+    const id = select.value;
+    if (contextBusy) {
+      select.value = profile?.locationId ?? "";
+      return;
+    }
+    sessionBusy = true;
+    sessionNote = null;
     try {
-      profile = await bridge.chooseLocation(id);
-      menu = await bridge.menu();
+      applyProfile(await bridge.chooseLocation(id));
     } catch (e) {
       sessionNote = message(e);
+    } finally {
+      await reconcileAfterAction();
+      // Rejected changes may leave the select's DOM value ahead of local truth.
+      select.value = profile?.locationId ?? "";
+      sessionBusy = false;
     }
   }
 
   async function syncNow() {
+    if (contextBusy) return;
     syncing = true;
     sessionNote = null;
     try {
       const r = await bridge.syncNow();
-      status = await bridge.status();
       sessionNote = r.stopped ? `Not synced: ${r.stopped}.` : `${r.synced} synced, ${r.remaining} waiting.`;
     } catch (e) {
       sessionNote = message(e);
     } finally {
+      await reconcileAfterAction();
       syncing = false;
     }
   }
 
   async function saveName(event: SubmitEvent) {
     event.preventDefault();
+    if (savingName || loading) return;
+    savingName = true;
+    const submitted = name;
     nameNote = null;
     try {
-      profile = await bridge.setDisplayName(name);
-      name = profile.displayName ?? "";
+      const next = await bridge.setDisplayName(submitted);
+      if (name === submitted) nameDirty = false;
+      applyProfile(next);
       nameNote = "Saved on this device.";
     } catch (e) {
       nameNote = message(e);
+    } finally {
+      savingName = false;
     }
   }
 
@@ -176,10 +262,11 @@
     <form class="card pad" onsubmit={saveName}>
       <label class="field">
         <span>Name for the greeting</span>
-        <input type="text" maxlength="40" autocomplete="given-name" bind:value={name} placeholder="e.g. Maya" />
+        <input type="text" maxlength="40" autocomplete="given-name" bind:value={name}
+          oninput={() => (nameDirty = true)} placeholder="e.g. Maya" />
       </label>
-      <button class="btn outline" type="submit">Save name</button>
-      <p class="note muted">{nameNote ?? "Stored on this device only."}</p>
+      <button class="btn outline" type="submit" disabled={loading || savingName}>{savingName ? "Saving…" : "Save name"}</button>
+      <p class="note muted" role="status">{nameNote ?? "Stored on this device only."}</p>
     </form>
   </section>
 
@@ -189,12 +276,12 @@
       <div class="card pad">
         <p class="big">{profile.organizationName}</p>
         <p class="muted">
-          Signed in as {profile.displayName}{profile.role ? ` (${profile.role})` : ""}. {menu.length} dishes on the menu.
+          Signed in as {profile.accountDisplayName ?? "staff"}{profile.role ? ` (${profile.role})` : ""}. {menu.length} dishes on the menu.
         </p>
         {#if locations.length > 1}
           <label class="field">
             <span>Location</span>
-            <select value={profile.locationId} onchange={pickLocation}>
+            <select value={profile.locationId} onchange={pickLocation} disabled={contextBusy}>
               {#each locations as l (l.id)}<option value={l.id}>{l.name}</option>{/each}
             </select>
           </label>
@@ -202,8 +289,8 @@
           <p class="muted">Location: {profile.locationName}</p>
         {/if}
         <div class="row">
-          <button class="btn outline" onclick={syncNow} disabled={syncing}>{syncing ? "Syncing…" : "Sync now"}</button>
-          <button class="btn outline" onclick={signOut}>Sign out</button>
+          <button class="btn outline" onclick={syncNow} disabled={contextBusy}>{syncing ? "Syncing…" : "Sync now"}</button>
+          <button class="btn outline" onclick={signOut} disabled={contextBusy}>Sign out</button>
         </div>
         <p class="note muted mono">{profile.serverUrl}</p>
       </div>
@@ -226,16 +313,22 @@
           <span>Password</span>
           <input type="password" autocomplete="current-password" bind:value={password} required />
         </label>
-        <button class="btn primary" type="submit" disabled={signingIn}>{signingIn ? "Signing in…" : "Sign in"}</button>
+        <button class="btn primary" type="submit" disabled={contextBusy}>{signingIn ? "Signing in…" : "Sign in"}</button>
       </form>
     {/if}
+    {#if importBusy}<p class="note muted" role="status">Finish reading or saving the menu before changing your restaurant session.</p>{/if}
     {#if sessionNote}<p class="note muted" role="status">{sessionNote}</p>{/if}
   </section>
 
   {#if profile?.signedIn && (profile.role === "admin" || profile.role === "manager")}
     <section>
       <h2 class="kicker">Menu</h2>
-      <MenuImport currentCount={menu.length} onSaved={(m) => (menu = m)} />
+      <fieldset class="import-controls" disabled={loading || signingIn || sessionBusy || syncing}>
+        {#key `${profile.serverUrl ?? ""}:${profile.locationId ?? ""}`}
+          <MenuImport currentCount={menu.length} destination={profile.locationName ?? "Selected location"}
+            onbusychange={importBusyChanged} onSaved={(m) => (menu = m)} />
+        {/key}
+      </fieldset>
     </section>
   {/if}
 
@@ -311,16 +404,25 @@
   section .kicker {
     margin-bottom: 10px;
   }
+  .import-controls {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+  }
   .pad {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
     padding: 16px;
   }
   .pad p {
     margin: 0;
+    overflow-wrap: anywhere;
   }
   .big {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     font-family: var(--serif);
@@ -341,10 +443,13 @@
   }
   .field {
     display: grid;
+    min-width: 0;
     gap: 8px;
   }
   .field input,
   .field select {
+    width: 100%;
+    min-width: 0;
     min-height: var(--tap);
     padding: 0 14px;
     border-radius: var(--radius);
@@ -357,7 +462,7 @@
   }
   .row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 10px;
   }
   .signin {

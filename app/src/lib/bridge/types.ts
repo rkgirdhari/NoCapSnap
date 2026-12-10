@@ -33,6 +33,8 @@ export interface MenuItem {
 
 export interface Profile {
   displayName: string | null;
+  /** Authenticated account identity, separate from the device-only greeting. */
+  accountDisplayName?: string | null;
   locationId: string | null;
   locationName: string | null;
   isDemo: boolean;
@@ -91,6 +93,17 @@ export interface StoreStatus {
   synced: number;
 }
 
+/** Exact whole-store activity, independent of any recent-history page. */
+export interface ActivitySummary {
+  today: number;
+  week: number;
+  mostCaptured: { name: string; count: number }[];
+  /** Pending captures made at a real location, eligible for sync. */
+  pending: number;
+  lastSynced: string | null;
+  total: number;
+}
+
 export interface AppInfo {
   version: string;
   /** Debug build of the Rust core: adds developer-only tools such as simulateAck. */
@@ -115,11 +128,14 @@ export interface Bridge {
   menu(): Promise<MenuItem[]>;
   /** Reads the restaurant's own website through the server and drafts a menu. Admin or manager only. Saves nothing. */
   previewMenuImport(siteUrl: string): Promise<ImportDraft>;
-  /** Saves the reviewed menu for this location and returns the phone's refreshed menu. */
-  saveMenuImport(items: MenuChoice[]): Promise<MenuItem[]>;
+  /** Saves only if the selected location still matches the reviewed destination. */
+  saveMenuImport(items: MenuChoice[], expectedLocationId: string): Promise<MenuItem[]>;
   /** Processes the photo on the device (2048 px, metadata stripped) and queues it. */
   ingest(photo: Uint8Array, details: CaptureDetails): Promise<CaptureRecord>;
-  list(limit?: number): Promise<CaptureRecord[]>;
+  /** Newest first; offset permits access beyond the bounded recent page. */
+  list(limit?: number, offset?: number): Promise<CaptureRecord[]>;
+  /** Today is [dayStart, dayEnd); week/rankings are [weekStart, now]. RFC 3339 bounds. */
+  activity(dayStart: string, dayEnd: string, weekStart: string, now: string): Promise<ActivitySummary>;
   get(clientId: string): Promise<CaptureRecord | null>;
   /** The processed photo (or its thumbnail) as a JPEG blob. */
   media(sha256: string, thumb: boolean): Promise<Blob>;

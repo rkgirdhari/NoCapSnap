@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { bridge } from "$lib/bridge";
   import { connectivity } from "$lib/connectivity.svelte";
   import Icon from "./Icon.svelte";
@@ -8,10 +9,12 @@
   let note = $state<string | null>(null);
   let clear: ReturnType<typeof setTimeout> | undefined;
 
+  onDestroy(() => clearTimeout(clear));
+
   function show(text: string) {
     note = text;
     clearTimeout(clear);
-    clear = setTimeout(() => (note = null), 4000);
+    clear = setTimeout(() => (note = null), 8000);
   }
 
   async function syncNow() {
@@ -19,7 +22,12 @@
     syncing = true;
     try {
       const r = await bridge.syncNow();
-      show(r.stopped ? `Not synced: ${r.stopped}` : r.synced ? `${r.synced} synced` : "Nothing to sync");
+      if (!r.synced && !r.refused && !r.remaining && !r.stopped) {
+        show("Nothing to sync");
+      } else {
+        const counts = `${r.synced} synced · ${r.refused} refused · ${r.remaining} remaining`;
+        show(`${counts}${r.stopped ? `. Stopped: ${r.stopped}` : ""}${r.stopped || r.refused ? ". Check connection and sign-in in Settings before retrying." : r.remaining ? ". Retry sync for the remaining plates." : ""}`);
+      }
     } catch (e) {
       const signedIn = await bridge.profile().then((p) => p.signedIn, () => false);
       show(signedIn ? (e instanceof Error ? e.message : String(e)) : "Sign in to sync (Settings)");
@@ -38,7 +46,7 @@
     <Icon name="cloud-off" size={21} />
   {/if}
   <span class="dot" aria-hidden="true"></span>
-  <span role="status">{note ?? (connectivity.online ? "Online" : "Offline")}</span>
+  <span role="status" aria-atomic="true">{note ?? (connectivity.online ? "Online" : "Offline")}</span>
 </span>
 
 <style>
@@ -46,6 +54,9 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: 13.5px;
     font-weight: 500;
     color: var(--text);
@@ -56,6 +67,7 @@
   }
   .sync {
     display: inline-flex;
+    flex: none;
     margin: -10px 0 -10px -10px;
     padding: 10px 2px 10px 10px;
     border: 0;
@@ -83,6 +95,7 @@
   .dot {
     width: 8px;
     height: 8px;
+    flex: none;
     border-radius: 50%;
     background: var(--ok-dot);
   }

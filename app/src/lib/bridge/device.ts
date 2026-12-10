@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  ActivitySummary,
   AppInfo,
   Bridge,
   CaptureRecord,
@@ -38,7 +39,7 @@ export const deviceBridge: Bridge = {
   setDisplayName: (name) => invoke<Profile>("profile_set_name", { name }),
   menu: () => invoke<MenuItem[]>("menu_list"),
   previewMenuImport: (siteUrl) => invoke<ImportDraft>("menu_import_preview", { siteUrl }),
-  saveMenuImport: (items: MenuChoice[]) => invoke<MenuItem[]>("menu_import_save", { items }),
+  saveMenuImport: (items: MenuChoice[], expectedLocationId) => invoke<MenuItem[]>("menu_import_save", { items, expectedLocationId }),
   // The photo is the IPC body (raw bytes, or base64 on Android); the choices
   // ride along as percent-encoded headers, which both transports carry.
   ingest: async (photo, details) =>
@@ -48,7 +49,8 @@ export const deviceBridge: Bridge = {
         ...(details.tableLabel ? { "x-capsnap-table-label": encodeURIComponent(details.tableLabel) } : {}),
       },
     }),
-  list: (limit = 200) => invoke<CaptureRecord[]>("list_captures", { limit }),
+  list: (limit = 200, offset = 0) => invoke<CaptureRecord[]>("list_captures", { limit, offset }),
+  activity: (dayStart, dayEnd, weekStart, now) => invoke<ActivitySummary>("activity_summary", { dayStart, dayEnd, weekStart, now }),
   get: (clientId) => invoke<CaptureRecord | null>("capture_get", { clientId }),
   media: async (sha256, thumb) => {
     const bytes = await invoke<ArrayBuffer>("capture_media", { sha256, thumb });

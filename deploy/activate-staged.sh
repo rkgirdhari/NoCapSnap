@@ -62,5 +62,6 @@ find "$staging" -type f -exec chmod 0644 {} +
 mv "$staging" "$web"
 install -D -m 0755 "$STAGE/capsnap-server" "$ROOT/releases/$RELEASE/capsnap-server"
 # Existing release logic, retention and backup-failure pause remain authoritative.
+install -m 0755 "$HERE/bin/capsnap-release" /usr/local/sbin/capsnap-release
 capsnap-release activate "$ROOT/releases/$RELEASE"
 bash "$HERE/web-activate.sh" activate "$web" --domain "$DOMAIN"

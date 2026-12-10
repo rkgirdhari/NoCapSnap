@@ -22,6 +22,12 @@
   let selectedId = $state<string | null>(null);
   let tableLabel = $state("");
   let loadError = $state<string | null>(null);
+  let profileError = $state<string | null>(null);
+  let recentError = $state<string | null>(null);
+  let menuState = $state<"loading" | "ready" | "error">("loading");
+  let loadToken = 0;
+  let destroyed = false;
+  const prepareError = $derived([loadError, profileError, recentError].filter(Boolean).join(" "));
 
   const categories = $derived(["All", ...new Set(menu.map((m) => m.category))]);
   const visible = $derived.by(() => {
@@ -34,22 +40,55 @@
   const labelError = $derived(tableLabelError(tableLabel));
   const cleanLabel = $derived(tableLabel.trim() || null);
   const menuIsDemo = $derived(menu.length > 0 && menu.every((m) => m.source === "demo"));
-  const canContinue = $derived((menu.length === 0 || selected !== null) && !labelError);
+  const canContinue = $derived(menuState === "ready" && (menu.length === 0 || selected !== null) && !labelError);
 
-  onMount(async () => {
+  onMount(() => {
     // Steps don't survive a reload or a return from another screen: start over.
     if (page.state.step) replaceState("", {});
-    try {
-      const [p, items, recent] = await Promise.all([bridge.profile(), bridge.menu(), bridge.list(200)]);
-      profile = p;
-      menu = items;
-      const latest: Record<string, string> = {};
-      for (const c of recent) if (c.menuItemId && !latest[c.menuItemId]) latest[c.menuItemId] = c.sha256;
-      lastPhoto = latest;
-    } catch (e) {
-      loadError = message(e);
-    }
+    void loadPrepare();
   });
+
+  async function loadPrepare() {
+    const token = ++loadToken;
+    const current = () => !destroyed && token === loadToken;
+    menuState = "loading";
+    loadError = profileError = recentError = null;
+    // Menu readiness gates capture; location and recent thumbnails are optional.
+    // Each read settles independently, so an optional failure cannot discard a menu.
+    await Promise.all([
+      (async () => {
+        try {
+          const items = await bridge.menu();
+          if (!current()) return;
+          menu = items;
+          menuState = "ready";
+        } catch (e) {
+          if (!current()) return;
+          menuState = "error";
+          loadError = `The menu could not be loaded. ${message(e)}`;
+        }
+      })(),
+      (async () => {
+        try {
+          const p = await bridge.profile();
+          if (current()) profile = p;
+        } catch (e) {
+          if (current()) profileError = `Location details could not be loaded. ${message(e)}`;
+        }
+      })(),
+      (async () => {
+        try {
+          const recent = await bridge.list(200);
+          if (!current()) return;
+          const latest: Record<string, string> = {};
+          for (const c of recent) if (c.menuItemId && !latest[c.menuItemId]) latest[c.menuItemId] = c.sha256;
+          lastPhoto = latest;
+        } catch (e) {
+          if (current()) recentError = `Recent dish photos could not be loaded. ${message(e)}`;
+        }
+      })(),
+    ]);
+  }
 
   function continueToCamera() {
     if (!canContinue) return;
@@ -63,6 +102,7 @@
   // phone's own camera app through a file input.
   let route = $state<CameraRoute>(cameraRoute());
   let live = $state(false);
+  let starting = $state(false);
   let cameraError = $state<string | null>(null);
   let video = $state<HTMLVideoElement>();
   let stream: MediaStream | null = null;
@@ -71,11 +111,30 @@
   let startToken = 0;
   const inAppCamera = typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
 
+  function onCaptureStep(expected: "camera" | "review") {
+    return !destroyed && page.url.pathname === "/capture" && page.state.step === expected;
+  }
+
   function stopStream() {
     startToken++;
+    starting = false;
     stream?.getTracks().forEach((t) => t.stop());
+    if (video) video.srcObject = null;
     stream = null;
     live = false;
+  }
+
+  function stopStarted(started: MediaStream) {
+    started.getTracks().forEach((t) => t.stop());
+    if (stream === started) {
+      if (video?.srcObject === started) video.srcObject = null;
+      stream = null;
+      live = false;
+    }
+  }
+
+  function cameraStartCurrent(token: number) {
+    return token === startToken && onCaptureStep("camera") && route === "viewfinder" && !document.hidden;
   }
 
   function describeCameraError(e: unknown): string {
@@ -88,51 +147,117 @@
   }
 
   async function startCamera() {
+    if (!inAppCamera || route !== "viewfinder" || starting || live || photoBusy || !onCaptureStep("camera") || document.hidden) return;
     cameraError = null;
     const token = ++startToken;
+    starting = true;
+    let started: MediaStream | null = null;
     try {
-      const started = await navigator.mediaDevices.getUserMedia({
+      started = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" }, width: { ideal: 2048 }, height: { ideal: 1536 } },
         audio: false,
       });
-      if (token !== startToken || route !== "viewfinder" || page.state.step !== "camera") {
-        started.getTracks().forEach((t) => t.stop());
+      if (!cameraStartCurrent(token)) {
+        stopStarted(started);
         return;
       }
       stream = started;
       live = true;
       await tick();
-      if (video) {
-        video.srcObject = stream;
-        await video.play();
+      if (!cameraStartCurrent(token) || !video) {
+        stopStarted(started);
+        return;
       }
+      video.srcObject = started;
+      await video.play();
+      if (!cameraStartCurrent(token)) stopStarted(started);
     } catch (e) {
-      if (token !== startToken) return;
+      if (started) stopStarted(started);
+      if (!cameraStartCurrent(token)) return;
       stopStream();
       cameraError = describeCameraError(e);
+    } finally {
+      if (token === startToken) starting = false;
     }
   }
 
-  async function takeFrame() {
-    if (!video?.videoWidth) return;
-    const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext("2d")?.drawImage(video, 0, 0);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
-    stopStream();
-    if (blob) await usePhoto(blob);
-    else cameraError = "The camera frame could not be captured. Try again.";
+  let photoToken = 0;
+  let photoBusy = $state(false);
+  let pickerToken: number | null = null;
+
+  function invalidatePhoto() {
+    photoToken++;
+    photoBusy = false;
+    pickerToken = null;
   }
 
-  function onPicked(event: Event) {
+  function photoCurrent(token: number, sourceRoute: CameraRoute) {
+    return token === photoToken && photoBusy && onCaptureStep("camera") && route === sourceRoute && !document.hidden;
+  }
+
+  function beginPhoto(sourceRoute: CameraRoute) {
+    if (photoBusy || !onCaptureStep("camera") || route !== sourceRoute || document.hidden) return null;
+    photoBusy = true;
+    cameraError = null;
+    return ++photoToken;
+  }
+
+  function finishPhoto(token: number) {
+    if (token === photoToken) photoBusy = false;
+  }
+
+  async function takeFrame() {
+    if (!live || !video?.videoWidth || !video.videoHeight) return;
+    const token = beginPhoto("viewfinder");
+    if (token === null) return;
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("The camera frame could not be captured. Try again.");
+      ctx.drawImage(video, 0, 0);
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+      if (!photoCurrent(token, "viewfinder")) return;
+      if (!blob) throw new Error("The camera frame could not be captured. Try again.");
+      stopStream();
+      await usePhoto(blob, token, "viewfinder");
+    } catch (e) {
+      if (photoCurrent(token, "viewfinder")) cameraError = message(e);
+    } finally {
+      finishPhoto(token);
+    }
+  }
+
+  function onPickerOpen(event: MouseEvent) {
+    const token = beginPhoto("phone");
+    if (token === null) event.preventDefault();
+    else pickerToken = token;
+  }
+
+  function onPickerCancel() {
+    if (pickerToken !== null) finishPhoto(pickerToken);
+    pickerToken = null;
+  }
+
+  async function onPicked(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
+    const token = pickerToken;
+    pickerToken = null;
     input.value = "";
-    if (file) usePhoto(file);
+    if (token === null) return;
+    try {
+      if (file && photoCurrent(token, "phone")) await usePhoto(file, token, "phone");
+    } catch (e) {
+      if (photoCurrent(token, "phone")) cameraError = message(e);
+    } finally {
+      finishPhoto(token);
+    }
   }
 
   function switchRoute() {
+    invalidatePhoto();
     stopStream();
     cameraError = null;
     route = route === "viewfinder" ? "phone" : "viewfinder";
@@ -144,16 +269,19 @@
   let photo = $state<{ bytes: Uint8Array; url: string } | null>(null);
   let saving = $state(false);
   let saveError = $state<string | null>(null);
+  let saveToken = 0;
 
   function clearPhoto() {
     if (photo) URL.revokeObjectURL(photo.url);
     photo = null;
   }
 
-  async function usePhoto(blob: Blob) {
+  async function usePhoto(blob: Blob, token: number, sourceRoute: CameraRoute) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (!photoCurrent(token, sourceRoute)) return;
     clearPhoto();
     saveError = null;
-    photo = { bytes: new Uint8Array(await blob.arrayBuffer()), url: URL.createObjectURL(blob) };
+    photo = { bytes, url: URL.createObjectURL(blob) };
     pushState("", { step: "review" });
   }
 
@@ -166,32 +294,48 @@
   }
 
   async function save() {
-    if (!photo || saving) return;
+    if (!photo || saving || !onCaptureStep("review")) return;
+    const token = ++saveToken;
+    const current = () => token === saveToken && onCaptureStep("review");
     saving = true;
     saveError = null;
     try {
       const capture = await bridge.ingest(photo.bytes, { menuItemId: selectedId, tableLabel: cleanLabel });
+      // Ingestion has already saved locally. Back remains allowed, but a late
+      // completion must not redirect from the screen the user chose instead.
+      if (!current()) return;
       clearPhoto();
       await goto(`/invite?c=${encodeURIComponent(capture.clientId)}&from=capture`, { replaceState: true });
     } catch (e) {
-      saveError = message(e);
+      if (current()) saveError = message(e);
     } finally {
-      saving = false;
+      if (!destroyed) saving = false;
     }
   }
 
   // ---------- Step bookkeeping ----------
   $effect(() => {
-    if (step !== "camera" && live) stopStream(); // never leave the camera running off-screen
-    if (step === "camera" && photo) clearPhoto(); // back from review = retake
-    if (step === "camera" && restartCamera) {
+    const onCapture = page.url.pathname === "/capture";
+    if (!onCapture || step !== "camera") {
+      stopStream(); // also invalidates a permission request that is still pending
+      invalidatePhoto();
+    }
+    if (!onCapture || step !== "review") {
+      saveToken++;
+      if (photo) clearPhoto(); // back from review = retake
+    }
+    if (onCapture && step === "camera" && restartCamera) {
       restartCamera = false;
       startCamera();
     }
   });
 
   function onVisibility() {
-    if (document.hidden && live) stopStream();
+    if (document.hidden) {
+      stopStream(); // hidden must invalidate pending starts even while live is false
+      // The phone picker intentionally hands off to another app while hidden.
+      if (route === "viewfinder") invalidatePhoto();
+    }
   }
   $effect(() => {
     document.addEventListener("visibilitychange", onVisibility);
@@ -199,6 +343,10 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
+    loadToken++;
+    saveToken++;
+    invalidatePhoto();
     stopStream();
     clearPhoto();
   });
@@ -232,12 +380,16 @@
       </div>
     {/if}
 
-    {#if loadError}
-      <p class="error" role="alert">{loadError}</p>
+    {#if prepareError}
+      <p class="error" role="alert">{prepareError}</p>
+      <button class="btn outline" onclick={loadPrepare} disabled={menuState === "loading"}>Retry loading</button>
     {/if}
 
-    <fieldset class="dishes">
+    <fieldset class="dishes" aria-busy={menuState === "loading"}>
       <legend class="visually-hidden">Dish</legend>
+      {#if menuState === "loading"}
+        <p class="helper" role="status">Loading the menu…</p>
+      {/if}
       {#each visible as item (item.id)}
         <label class="dish" class:on={selectedId === item.id}>
           <input class="visually-hidden" type="radio" name="dish" value={item.id} bind:group={selectedId} />
@@ -248,9 +400,9 @@
           </span>
         </label>
       {:else}
-        {#if menu.length}
+        {#if menuState === "ready" && menu.length}
           <p class="helper">No dish matches “{query.trim()}”.</p>
-        {:else if !loadError}
+        {:else if menuState === "ready"}
           <p class="helper">No menu on this device yet. You can still capture the plate.</p>
         {/if}
       {/each}
@@ -288,7 +440,7 @@
       {#if live}
         <!-- svelte-ignore a11y_media_has_caption -->
         <video bind:this={video} playsinline muted></video>
-        <button class="shutter" onclick={takeFrame} aria-label="Take photo"><span></span></button>
+        <button class="shutter" onclick={takeFrame} disabled={starting || photoBusy} aria-label="Take photo"><span></span></button>
       {:else}
         <div class="empty">
           <svg class="guide" viewBox="0 0 100 100" aria-hidden="true">
@@ -296,17 +448,17 @@
           </svg>
           {#if route === "viewfinder"}
             <p>CapSnap uses the camera only while you frame the plate.</p>
-            <button class="btn primary" onclick={startCamera} disabled={!inAppCamera}>
-              <Icon name="camera" /> Start camera
+            <button class="btn primary" onclick={startCamera} disabled={!inAppCamera || starting || photoBusy}>
+              <Icon name="camera" /> {starting ? "Starting camera…" : photoBusy ? "Preparing photo…" : "Start camera"}
             </button>
             {#if !inAppCamera}
               <p class="helper">No in-app camera here. Use the phone camera app instead.</p>
             {/if}
           {:else}
             <p>Opens your phone's camera app, then brings the photo back here.</p>
-            <label class="btn primary picker">
-              <Icon name="camera" /> Open camera app
-              <input class="visually-hidden" type="file" accept="image/*" capture="environment" onchange={onPicked} />
+            <label class="btn primary picker" aria-disabled={photoBusy}>
+              <Icon name="camera" /> {photoBusy ? "Preparing photo…" : "Open camera app"}
+              <input class="visually-hidden" type="file" accept="image/*" capture="environment" onclick={onPickerOpen} oncancel={onPickerCancel} onchange={onPicked} />
             </label>
           {/if}
         </div>
@@ -529,7 +681,7 @@
   .frame video {
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain; /* show every source pixel that takeFrame will save */
     display: block;
   }
   .empty {
@@ -634,13 +786,16 @@
     font-weight: 700;
     line-height: 1.15;
     color: var(--headline);
+    overflow-wrap: anywhere;
   }
   .what-where {
     margin-top: 8px !important;
     color: var(--muted);
   }
   .nowrap {
-    white-space: nowrap;
+    display: inline-block;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .what-where .dot {
     margin: 0 0.8em;
@@ -660,7 +815,7 @@
   }
   .pair {
     display: grid;
-    grid-template-columns: auto 1fr;
+    grid-template-columns: auto minmax(0, 1fr);
     gap: 10px;
   }
   .pair .btn {
@@ -671,5 +826,10 @@
   }
   .review .helper {
     margin: 14px 0 0;
+  }
+  @media (max-width: 380px) {
+    .pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 </style>

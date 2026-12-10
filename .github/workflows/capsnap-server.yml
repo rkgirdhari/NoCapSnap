@@ -10,6 +10,8 @@ on:
       - "server/**"
       - "crates/capsnap-onboard/**"
       - "crates/capsnap-store/**"
+      - "crates/capsnap-sync/**"
+      - "scripts/**"
       - "deploy/**"
       - ".github/workflows/capsnap-server.yml"
   push:
@@ -19,6 +21,8 @@ on:
       - "server/**"
       - "crates/capsnap-onboard/**"
       - "crates/capsnap-store/**"
+      - "crates/capsnap-sync/**"
+      - "scripts/**"
       - "deploy/**"
       - ".github/workflows/capsnap-server.yml"
   workflow_dispatch:
@@ -69,6 +73,14 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      - name: Local store and native sync regression tests
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/server/target
+        run: |
+          cargo fmt --manifest-path crates/capsnap-store/Cargo.toml --check
+          cargo fmt --manifest-path crates/capsnap-sync/Cargo.toml --check
+          cargo test --manifest-path crates/capsnap-store/Cargo.toml --locked
+          cargo test --manifest-path crates/capsnap-sync/Cargo.toml --locked
       - name: Deploy scripts
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q shellcheck; }
@@ -76,6 +88,8 @@ jobs:
           shellcheck -s sh deploy/bin/capsnap-release deploy/bin/capsnapctl
           shellcheck deploy/bin/capsnap-backup   # bash, by its shebang
           python3 -c "from pathlib import Path; compile(Path('deploy/render-web-site.py').read_text(), 'render-web-site.py', 'exec')"
+          shellcheck scripts/test-release-restart.sh
+          sh scripts/test-release-restart.sh
 
   web:
     name: Build production Svelte shell (Node 22)
@@ -97,7 +111,12 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm check
-          pnpm build
+          VITE_CAPSNAP_PREVIEW=0 pnpm build
+      - name: UI state and lifecycle regressions
+        run: |
+          node --test scripts/test-home-route.mjs scripts/test-insights-routes.mjs scripts/test-invite-source.mjs scripts/test-capture-source.mjs scripts/test-shared-uiux.mjs app/tests/history-uiux.test.mjs
+          node scripts/test-settings-source.mjs
+          python3 scripts/test-settings-sql.py
       - name: Package static output (no source or node_modules)
         run: |
           test -f app/build/index.html

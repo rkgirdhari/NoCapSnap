@@ -507,7 +507,7 @@ async fn guest_feedback_is_neutral_bounded_and_one_time() {
     let photo = call(
         &app,
         Method::GET,
-        "/api/v1/guest/photo",
+        &guest_path(&c, "/photo"),
         &[("cookie", &c)],
         Body::empty(),
     )

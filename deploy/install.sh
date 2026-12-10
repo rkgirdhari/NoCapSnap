@@ -232,6 +232,7 @@ if [ -n "$release" ]; then
     capsnap-release activate "$release"
 else
     say "the binary is unchanged; restarting to pick up any unit or settings change"
+    systemctl reset-failed capsnap
     systemctl restart capsnap
     capsnap-release status >/dev/null || die "the server is not healthy; see journalctl -u capsnap and journalctl --namespace=capsnap"
 fi

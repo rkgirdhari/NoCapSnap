@@ -114,6 +114,7 @@ struct StoreStatusDto {
 #[serde(rename_all = "camelCase")]
 struct ProfileDto {
     display_name: Option<String>,
+    account_display_name: Option<String>,
     location_id: Option<String>,
     location_name: Option<String>,
     /// True while the profile and menu are the local demo seed (signed out).
@@ -172,11 +173,19 @@ async fn store_status(state: State<'_, AppState>) -> CmdResult<StoreStatusDto> {
 async fn profile_get(state: State<'_, AppState>) -> CmdResult<ProfileDto> {
     let store = &state.store;
     let location_id = store.setting(Setting::LocationId).await.map_err(text)?;
+    let account_display_name = store
+        .setting(Setting::StaffDisplayName)
+        .await
+        .map_err(text)?;
+    let display_name = store
+        .setting(Setting::GreetingName)
+        .await
+        .map_err(text)?
+        .or_else(|| account_display_name.clone())
+        .filter(|name| !name.is_empty());
     Ok(ProfileDto {
-        display_name: store
-            .setting(Setting::StaffDisplayName)
-            .await
-            .map_err(text)?,
+        display_name,
+        account_display_name,
         location_name: store.setting(Setting::LocationName).await.map_err(text)?,
         is_demo: location_id.as_deref() == Some(capsnap_store::DEMO_LOCATION_ID),
         location_id,
@@ -198,24 +207,19 @@ async fn profile_get(state: State<'_, AppState>) -> CmdResult<ProfileDto> {
 #[tauri::command]
 async fn profile_set_name(name: String, state: State<'_, AppState>) -> CmdResult<ProfileDto> {
     let name = name.trim();
-    if name.is_empty() {
-        state
-            .store
-            .clear_setting(Setting::StaffDisplayName)
-            .await
-            .map_err(text)?;
-    } else if name.chars().count() > MAX_DISPLAY_NAME_CHARS || name.chars().any(char::is_control) {
+    if name.chars().count() > MAX_DISPLAY_NAME_CHARS || name.chars().any(char::is_control) {
         return Err(format!(
             "a display name is up to {MAX_DISPLAY_NAME_CHARS} characters"
         ));
-    } else {
-        state
-            .store
-            .set_setting(Setting::StaffDisplayName, name)
-            .await
-            .map_err(text)?;
     }
-    profile_get(state).await
+    let _one_at_a_time = state.sync_lock.lock().await;
+    // Keep a blank override too: clearing a greeting must not revive a legacy name.
+    state
+        .store
+        .set_setting(Setting::GreetingName, name)
+        .await
+        .map_err(text)?;
+    profile_get(state.clone()).await
 }
 
 #[tauri::command]
@@ -248,12 +252,14 @@ async fn menu_import_preview(
 #[tauri::command]
 async fn menu_import_save(
     items: Vec<capsnap_sync::MenuChoice>,
+    expected_location_id: String,
     state: State<'_, AppState>,
 ) -> CmdResult<Vec<MenuItemDto>> {
-    capsnap_sync::save_menu(&state.store, items)
+    let _one_at_a_time = state.sync_lock.lock().await;
+    capsnap_sync::save_menu_for_location(&state.store, items, &expected_location_id)
         .await
         .map_err(text)?;
-    menu_list(state).await
+    menu_list(state.clone()).await
 }
 
 /// Headers carry the dish and table label next to the raw photo body,
@@ -338,6 +344,7 @@ async fn session_sign_in(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CmdResult<SessionDto> {
+    let _one_at_a_time = state.sync_lock.lock().await;
     let signed = capsnap_sync::sign_in(
         &state.store,
         &server_url,
@@ -349,7 +356,7 @@ async fn session_sign_in(
     .map_err(text)?;
     spawn_sync(app);
     Ok(SessionDto {
-        profile: profile_get(state).await?,
+        profile: profile_get(state.clone()).await?,
         locations: signed.me.locations,
     })
 }
@@ -381,16 +388,18 @@ async fn open_privacy_policy(app: AppHandle, state: State<'_, AppState>) -> CmdR
 
 #[tauri::command]
 async fn session_sign_out(state: State<'_, AppState>) -> CmdResult<ProfileDto> {
+    let _one_at_a_time = state.sync_lock.lock().await;
     capsnap_sync::sign_out(&state.store).await.map_err(text)?;
-    profile_get(state).await
+    profile_get(state.clone()).await
 }
 
 /// Refreshes who this phone belongs to and the menu; lists allowed locations.
 #[tauri::command]
 async fn session_refresh(state: State<'_, AppState>) -> CmdResult<SessionDto> {
+    let _one_at_a_time = state.sync_lock.lock().await;
     let locations = capsnap_sync::refresh(&state.store).await.map_err(text)?;
     Ok(SessionDto {
-        profile: profile_get(state).await?,
+        profile: profile_get(state.clone()).await?,
         locations,
     })
 }
@@ -400,15 +409,11 @@ async fn session_choose_location(
     location_id: String,
     state: State<'_, AppState>,
 ) -> CmdResult<ProfileDto> {
-    let locations = capsnap_sync::refresh(&state.store).await.map_err(text)?;
-    let location = locations
-        .iter()
-        .find(|l| l.id == location_id)
-        .ok_or("that location isn't available to you")?;
-    capsnap_sync::choose_location(&state.store, location)
+    let _one_at_a_time = state.sync_lock.lock().await;
+    capsnap_sync::choose_location_id(&state.store, &location_id)
         .await
         .map_err(text)?;
-    profile_get(state).await
+    profile_get(state.clone()).await
 }
 
 #[tauri::command]
@@ -436,11 +441,72 @@ fn spawn_sync(app: AppHandle) {
 #[tauri::command]
 async fn list_captures(
     limit: Option<i64>,
+    offset: Option<i64>,
     state: State<'_, AppState>,
 ) -> CmdResult<Vec<CaptureDto>> {
     let limit = limit.unwrap_or(200).clamp(1, 1000);
-    let captures = state.store.list_recent(limit).await.map_err(text)?;
+    let offset = offset.unwrap_or(0).max(0);
+    let captures = state
+        .store
+        .list_captures(limit, offset)
+        .await
+        .map_err(text)?;
     Ok(captures.into_iter().map(Into::into).collect())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivitySummaryDto {
+    today: i64,
+    week: i64,
+    most_captured: Vec<MostCapturedDto>,
+    pending: i64,
+    last_synced: Option<String>,
+    total: i64,
+}
+
+#[derive(Serialize)]
+struct MostCapturedDto {
+    name: String,
+    count: i64,
+}
+
+#[tauri::command]
+async fn activity_summary(
+    day_start: String,
+    day_end: String,
+    week_start: String,
+    now: String,
+    state: State<'_, AppState>,
+) -> CmdResult<ActivitySummaryDto> {
+    let bounds = [&day_start, &day_end, &week_start, &now]
+        .map(|bound| chrono::DateTime::parse_from_rfc3339(bound))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "activity bounds must be RFC 3339 dates".to_string())?;
+    if bounds[0] >= bounds[1] || bounds[2] > bounds[3] {
+        return Err("activity bounds must be in chronological order".into());
+    }
+    let summary = state
+        .store
+        .activity_summary(&day_start, &day_end, &week_start, &now)
+        .await
+        .map_err(text)?;
+    Ok(ActivitySummaryDto {
+        today: summary.today,
+        week: summary.week,
+        most_captured: summary
+            .most_captured
+            .into_iter()
+            .map(|dish| MostCapturedDto {
+                name: dish.name,
+                count: dish.count,
+            })
+            .collect(),
+        pending: summary.pending,
+        last_synced: summary.last_synced,
+        total: summary.total,
+    })
 }
 
 #[tauri::command]
@@ -537,6 +603,7 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         sync_now,
         capture_ingest,
         list_captures,
+        activity_summary,
         capture_get,
         capture_media,
         run_selftest,
@@ -562,6 +629,7 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         sync_now,
         capture_ingest,
         list_captures,
+        activity_summary,
         capture_get,
         capture_media,
         run_selftest
